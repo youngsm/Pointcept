@@ -76,7 +76,6 @@ class SerializedAttention(PointModule):
         enable_flash=True,
         upcast_attention=True,
         upcast_softmax=True,
-        enable_canon=False,
     ):
         super().__init__()
         assert channels % num_heads == 0
@@ -84,7 +83,6 @@ class SerializedAttention(PointModule):
         self.num_heads = num_heads
         self.scale = qk_scale or (channels // num_heads) ** -0.5
         self.order_index = order_index
-        self.enable_canon = enable_canon
         self.upcast_attention = upcast_attention
         self.upcast_softmax = upcast_softmax
         self.enable_rpe = enable_rpe
