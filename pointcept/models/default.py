@@ -57,6 +57,7 @@ class DefaultSegmentorV2(nn.Module):
         if self.freeze_backbone:
             for p in self.backbone.parameters():
                 p.requires_grad = False
+            self.backbone.eval()
 
     def forward(self, input_dict, return_point=False):
         point = Point(input_dict)
@@ -93,6 +94,47 @@ class DefaultSegmentorV2(nn.Module):
         return return_dict
 
 @MODELS.register_module()
+class DefaultSegmentorV3(nn.Module):
+    def __init__(
+        self,
+        backbone=None,
+        criteria=None,
+        freeze_backbone=False,
+    ):
+        super().__init__()
+        self.backbone = build_model(backbone)
+        self.criteria = build_criteria(criteria)
+        self.freeze_backbone = freeze_backbone
+        if self.freeze_backbone:
+            for p in self.backbone.parameters():
+                p.requires_grad = False
+            self.backbone.eval()
+
+    def forward(self, input_dict, return_point=False):
+        point = Point(input_dict)
+        point = self.backbone(point)
+        seg_logits = point.pred_logits
+
+        return_dict = dict()
+        if return_point:
+            # PCA evaluator parse feat and coord in point
+            return_dict["point"] = point
+        # train
+        if self.training:
+            loss = self.criteria(seg_logits, input_dict["segment"])
+            return_dict["loss"] = loss
+        # eval
+        elif "segment" in input_dict.keys():
+            loss = self.criteria(seg_logits, input_dict["segment"])
+            return_dict["loss"] = loss
+            return_dict["seg_logits"] = seg_logits
+        # test
+        else:
+            return_dict["seg_logits"] = seg_logits
+        return return_dict
+
+
+@MODELS.register_module()
 class DefaultInsSegmentor(nn.Module):
     def __init__(
         self,
@@ -102,6 +144,7 @@ class DefaultInsSegmentor(nn.Module):
         criteria=None,
         freeze_backbone=False,
         imprint_weights=False,
+
     ):
         super().__init__()
         self.seg_head = (

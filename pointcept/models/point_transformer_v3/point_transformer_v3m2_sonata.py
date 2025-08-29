@@ -4,14 +4,16 @@ Point Transformer - V3 Mode2
 Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com)
 Please cite our work if the code is helpful to you.
 """
+from spconv import constants
 
-from addict import Dict
+constants.SPCONV_ALLOW_TF32 = True
+import spconv.pytorch as spconv
 import torch
 import torch.nn as nn
-from torch.nn.init import trunc_normal_
-import spconv.pytorch as spconv
 import torch_scatter
+from addict import Dict
 from timm.models.layers import DropPath
+from torch.nn.init import trunc_normal_
 
 try:
     import flash_attn
@@ -19,9 +21,9 @@ except ImportError:
     flash_attn = None
 
 from pointcept.models.builder import MODELS
+from pointcept.models.modules import PointModule, PointSequential
 from pointcept.models.utils.misc import offset2bincount
 from pointcept.models.utils.structure import Point
-from pointcept.models.modules import PointModule, PointSequential
 
 
 class LayerScale(nn.Module):
@@ -37,7 +39,6 @@ class LayerScale(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x.mul_(self.gamma) if self.inplace else x * self.gamma
-
 
 class RPE(torch.nn.Module):
     def __init__(self, patch_size, num_heads):
@@ -219,7 +220,7 @@ class SerializedAttention(PointModule):
             feat = (attn @ v).transpose(1, 2).reshape(-1, C)
         else:
             feat = flash_attn.flash_attn_varlen_qkvpacked_func(
-                qkv.half().reshape(-1, 3, H, C // H),
+                qkv.to(torch.bfloat16).reshape(-1, 3, H, C // H),
                 cu_seqlens,
                 max_seqlen=self.patch_size,
                 dropout_p=self.attn_drop if self.training else 0,
@@ -283,22 +284,36 @@ class Block(PointModule):
         enable_flash=True,
         upcast_attention=True,
         upcast_softmax=True,
+        enable_cpe=True,
+        shared_cpe_conv=None,
     ):
         super().__init__()
         self.channels = channels
         self.pre_norm = pre_norm
 
-        self.cpe = PointSequential(
-            spconv.SubMConv3d(
-                channels,
-                channels,
-                kernel_size=3,
-                bias=True,
-                indice_key=cpe_indice_key,
-            ),
-            nn.Linear(channels, channels),
-            norm_layer(channels),
-        )
+        if enable_cpe:
+            if shared_cpe_conv is not None:
+                # use shared conv but individual linear and norm
+                self.cpe = PointSequential(
+                    shared_cpe_conv,
+                    nn.Linear(channels, channels),
+                    norm_layer(channels),
+                )
+            else:
+                # individual conv, linear, and norm
+                self.cpe = PointSequential(
+                    spconv.SubMConv3d(
+                        channels,
+                        channels,
+                        kernel_size=3,
+                        bias=True,
+                        indice_key=cpe_indice_key,
+                    ),
+                    nn.Linear(channels, channels),
+                    norm_layer(channels),
+                )
+        else:
+            self.cpe = None
 
         self.norm1 = PointSequential(norm_layer(channels))
         self.ls1 = PointSequential(
@@ -340,10 +355,21 @@ class Block(PointModule):
         )
 
     def forward(self, point: Point):
+        if self.cpe is not None:
+            # shortcut = point.feat
+            # point = self.cpe(point)
+            # point.feat = shortcut + point.feat
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
+                orig_dtype = point.feat.dtype
+                point.feat = point.feat.to(dtype=torch.float32)
+                point.sparse_conv_feat = point.sparse_conv_feat.replace_feature(point.sparse_conv_feat.features.to(torch.float32).to(dtype=torch.float32))
+                shortcut = point.feat
+                point = self.cpe(point)
+                point.feat = shortcut + point.feat
+                assert point.feat.dtype == torch.float32, f"point.feat.dtype: {point.feat.dtype} != torch.float32"
+                point.feat = point.feat.to(orig_dtype)
         shortcut = point.feat
-        point = self.cpe(point)
-        point.feat = shortcut + point.feat
-        shortcut = point.feat
+
         if self.pre_norm:
             point = self.norm1(point)
         point = self.drop_path(self.ls1(self.attn(point)))
@@ -445,6 +471,22 @@ class GridPooling(PointModule):
             point_dict["color"] = torch_scatter.segment_csr(
                 point.color[indices], idx_ptr, reduce="mean"
             )
+        # if "energy" in point.keys():
+        #     import numpy as np
+
+        #     # undo log transform
+        #     min_val, max_val = 0.13, 20.0
+        #     y0 = np.log10(min_val)
+        #     y1 = np.log10(max_val + min_val)
+        #     x = (point.energy + 1) / 2
+        #     energy = 10 ** (x * (y1 - y0) + y0) - min_val
+        #     # sum energies within each cluster
+        #     energy_sum = torch_scatter.segment_csr(
+        #         energy[indices], idx_ptr, reduce="sum"
+        #     )
+        #     # back to log scale
+        #     energy_sum = 2 * (torch.log10(energy_sum + min_val) - y0) / (y1 - y0) - 1
+        #     point_dict["energy"] = energy_sum
         if "grid_size" in point.keys():
             point_dict["grid_size"] = point.grid_size * self.stride
 
@@ -500,6 +542,7 @@ class GridUnpooling(PointModule):
         if self.traceable:
             point.feat = feat
             parent["unpooling_parent"] = point
+            parent["unpooling_inverse"] = inverse
         return parent
 
 
@@ -511,6 +554,7 @@ class Embedding(PointModule):
         norm_layer=None,
         act_layer=None,
         mask_token=False,
+
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -570,6 +614,9 @@ class PointTransformerV3(PointModule):
         mask_token=False,
         enc_mode=False,
         freeze_encoder=False,
+        cpe_first_layer_only=False,
+        cpe_shared_weight=False,
+        embedding_act_layer=True,
     ):
         super().__init__()
         self.num_stages = len(enc_depths)
@@ -577,6 +624,7 @@ class PointTransformerV3(PointModule):
         self.shuffle_orders = shuffle_orders
         self.enc_mode = enc_mode
         self.freeze_encoder = freeze_encoder
+        self.embedding_act_layer = embedding_act_layer
 
         assert self.num_stages == len(stride) + 1
         assert self.num_stages == len(enc_depths)
@@ -597,9 +645,31 @@ class PointTransformerV3(PointModule):
             in_channels=in_channels,
             embed_channels=enc_channels[0],
             norm_layer=ln_layer,
-            act_layer=act_layer,
+            act_layer=act_layer if self.embedding_act_layer else None,
             mask_token=mask_token,
         )
+
+        # create shared cpe conv layers if needed
+        if cpe_shared_weight:
+            self.shared_cpe_convs = nn.ModuleDict()
+            for s in range(self.num_stages):
+                self.shared_cpe_convs[f"enc_stage{s}"] = spconv.SubMConv3d(
+                    enc_channels[s],
+                    enc_channels[s],
+                    kernel_size=3,
+                    bias=True,
+                    indice_key=f"stage{s}",
+                )
+            if not self.enc_mode:
+                dec_channels = list(dec_channels) + [enc_channels[-1]]
+                for s in range(self.num_stages - 1):
+                    self.shared_cpe_convs[f"dec_stage{s}"] = spconv.SubMConv3d(
+                        dec_channels[s],
+                        dec_channels[s],
+                        kernel_size=3,
+                        bias=True,
+                        indice_key=f"stage{s}",
+                    )
 
         # encoder
         enc_drop_path = [
@@ -621,7 +691,7 @@ class PointTransformerV3(PointModule):
                         act_layer=act_layer,
                     ),
                     name="down",
-                )
+                )            
             for i in range(enc_depths[s]):
                 enc.add(
                     Block(
@@ -644,6 +714,8 @@ class PointTransformerV3(PointModule):
                         enable_flash=enable_flash,
                         upcast_attention=upcast_attention,
                         upcast_softmax=upcast_softmax,
+                        enable_cpe=False if cpe_first_layer_only and i != 0 else True,
+                        shared_cpe_conv=self.shared_cpe_convs[f"enc_stage{s}"] if cpe_shared_weight else None,
                     ),
                     name=f"block{i}",
                 )
@@ -696,6 +768,8 @@ class PointTransformerV3(PointModule):
                             enable_flash=enable_flash,
                             upcast_attention=upcast_attention,
                             upcast_softmax=upcast_softmax,
+                            enable_cpe=False if cpe_first_layer_only and i != 0 else True,
+                            shared_cpe_conv=self.shared_cpe_convs[f"dec_stage{s}"] if cpe_shared_weight else None,
                         ),
                         name=f"block{i}",
                     )

@@ -71,6 +71,7 @@ MODEL_DIR=${EXP_DIR}/model
 CODE_DIR=${EXP_DIR}/code
 CONFIG_DIR=configs/${DATASET}/${CONFIG}.py
 
+LINKED_MODEL_DIR=/sdf/data/neutrino/youngsam/Pointcept/${EXP_DIR}/model
 
 echo " =========> CREATE EXP DIR <========="
 echo "Experiment dir: $ROOT_DIR/$EXP_DIR"
@@ -80,14 +81,17 @@ then
   WEIGHT=$MODEL_DIR/model_last.pth
 else
   RESUME=false
-  mkdir -p "$MODEL_DIR" "$CODE_DIR"
+  mkdir -p "$CODE_DIR"
   cp -r scripts tools pointcept "$CODE_DIR"
+  mkdir -p "$LINKED_MODEL_DIR"
+  ln -sfn "$LINKED_MODEL_DIR" "$MODEL_DIR"
 fi
 
 echo "Loading config in:" $CONFIG_DIR
 export PYTHONPATH=./$CODE_DIR
 echo "Running code in: $CODE_DIR"
 
+sleep 0.5
 
 echo " =========> RUN TASK <========="
 

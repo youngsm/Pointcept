@@ -9,7 +9,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Dict, Union
+from torch import Tensor
 from .builder import LOSSES
+from torch.nn.modules.loss import _WeightedLoss
 
 
 @LOSSES.register_module()
@@ -96,81 +98,66 @@ class BinaryFocalLoss(nn.Module):
 
 
 @LOSSES.register_module()
-class FocalLoss(nn.Module):
+class FocalLoss(_WeightedLoss):
     def __init__(
-        self, gamma=2.0, alpha=0.5, reduction="mean", loss_weight=1.0, ignore_index=-1
+        self,
+        weight: Optional[Tensor] = None,
+        size_average: Optional[bool] = None,
+        reduce: Optional[bool] = None,
+        reduction: str = "mean",
+        gamma: float = 2,
+        ignore_index: int = -1,
+        loss_weight: float = 1.0,
+        penalize_pred: bool = False,
     ):
-        """Focal Loss
-        <https://arxiv.org/abs/1708.02002>`
-        """
-        super(FocalLoss, self).__init__()
-        assert reduction in (
-            "mean",
-            "sum",
-        ), "AssertionError: reduction should be 'mean' or 'sum'"
-        assert isinstance(
-            alpha, (float, list)
-        ), "AssertionError: alpha should be of type float"
-        assert isinstance(gamma, float), "AssertionError: gamma should be of type float"
-        assert isinstance(
-            loss_weight, float
-        ), "AssertionError: loss_weight should be of type float"
-        assert isinstance(ignore_index, int), "ignore_index must be of type int"
-        self.gamma = gamma
-        self.alpha = alpha
-        self.reduction = reduction
-        self.loss_weight = loss_weight
-        self.ignore_index = ignore_index
-
-    def forward(self, pred, target, **kwargs):
-        """Forward function.
-        Args:
-            pred (torch.Tensor): The prediction with shape (N, C) where C = number of classes.
-            target (torch.Tensor): The ground truth. If containing class
-                indices, shape (N) where each value is 0≤targets[i]≤C−1, If containing class probabilities,
-                same shape as the input.
-        Returns:
-            torch.Tensor: The calculated loss
-        """
-        # [B, C, d_1, d_2, ..., d_k] -> [C, B, d_1, d_2, ..., d_k]
-        pred = pred.transpose(0, 1)
-        # [C, B, d_1, d_2, ..., d_k] -> [C, N]
-        pred = pred.reshape(pred.size(0), -1)
-        # [C, N] -> [N, C]
-        pred = pred.transpose(0, 1).contiguous()
-        # (B, d_1, d_2, ..., d_k) --> (B * d_1 * d_2 * ... * d_k,)
-        target = target.view(-1).contiguous()
-        assert pred.size(0) == target.size(
-            0
-        ), "The shape of pred doesn't match the shape of target"
-        valid_mask = target != self.ignore_index
-        target = target[valid_mask]
-        pred = pred[valid_mask]
-
-        if len(target) == 0:
-            return 0.0
-
-        num_classes = pred.size(1)
-        target = F.one_hot(target, num_classes=num_classes)
-
-        alpha = self.alpha
-        if isinstance(alpha, list):
-            alpha = pred.new_tensor(alpha)
-        pred_sigmoid = pred.sigmoid()
-        target = target.type_as(pred)
-        one_minus_pt = (1 - pred_sigmoid) * target + pred_sigmoid * (1 - target)
-        focal_weight = (alpha * target + (1 - alpha) * (1 - target)) * one_minus_pt.pow(
-            self.gamma
+        super().__init__(
+            torch.tensor(weight) if weight is not None else None,
+            size_average,
+            reduce,
+            reduction,
         )
+        self.gamma = gamma
+        self.ignore_index = ignore_index
+        self.loss_weight = loss_weight
+        self.penalize_pred = penalize_pred
+
+    def forward(self, pred, target):
+        if self.weight is not None and self.weight.device != pred.device:
+            self.weight = self.weight.to(pred.device)
+        flattened_logits = pred.reshape(-1, pred.shape[-1])
+        flattened_labels = target.view(-1).long()
+
+        p_t = flattened_logits.softmax(dim=-1)
+        ce_loss = F.cross_entropy(
+            flattened_logits,
+            flattened_labels,
+            reduction="none",
+            ignore_index=self.ignore_index,
+        )  # -log(p_t)
+
+        if self.weight is not None:
+            alpha_t = self.weight[
+                flattened_labels
+                if self.penalize_pred
+                else flattened_logits.argmax(dim=-1)
+            ]
+        else:
+            alpha_t = 1.0
 
         loss = (
-            F.binary_cross_entropy_with_logits(pred, target, reduction="none")
-            * focal_weight
+            alpha_t
+            * ((1 - p_t[torch.arange(p_t.shape[0]), flattened_labels]) ** self.gamma)
+            * ce_loss
         )
+
         if self.reduction == "mean":
-            loss = loss.mean()
+            loss = loss.sum() / target.ne(self.ignore_index).sum()
         elif self.reduction == "sum":
-            loss = loss.total()
+            loss = loss.sum()
+        elif self.reduction == "none":
+            pass
+        else:
+            raise ValueError(f"Invalid reduction: {self.reduction}")
         return self.loss_weight * loss
 
 

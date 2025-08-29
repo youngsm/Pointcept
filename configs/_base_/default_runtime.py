@@ -9,19 +9,22 @@ num_worker = 16  # total worker in all gpu
 batch_size = 16  # total batch size in all gpu
 batch_size_val = None  # auto adapt to bs 1 for each gpu
 batch_size_test = None  # auto adapt to bs 1 for each gpu
-epoch = 100  # total epoch, data loop = epoch // eval_epoch
-eval_epoch = 1  # sche total eval & checkpoint epoch
+epoch = 800  # total epoch, data loop = epoch // eval_epoch
+eval_epoch = 800  # sche total eval & checkpoint epoch
 clip_grad = None  # disable with None, enable with a float
 
 sync_bn = False
 enable_amp = False
-amp_dtype = "float16"
+amp_dtype = "bfloat16"
 empty_cache = False
 empty_cache_per_epoch = False
 find_unused_parameters = False
-
+matmul_precision = None
+prefetch_factor = None
+detect_anomaly = False
 mix_prob = 0
 param_dicts = None  # example: param_dicts = [dict(keyword="block", lr_scale=0.1)]
+deterministic = False
 
 # hook
 hooks = [

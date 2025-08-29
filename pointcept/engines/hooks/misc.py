@@ -5,6 +5,7 @@ Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com)
 Please cite our work if the code is helpful to you.
 """
 
+import re
 import sys
 import glob
 import os
@@ -12,6 +13,7 @@ import shutil
 import time
 import gc
 import torch
+import torch.nn as nn
 import torch.utils.data
 from collections import OrderedDict
 
@@ -100,7 +102,7 @@ class InformationWriter(HookBase):
     def after_step(self):
         if "model_output_dict" in self.trainer.comm_info.keys():
             model_output_dict = self.trainer.comm_info["model_output_dict"]
-            self.model_output_keys = model_output_dict.keys()
+            self.model_output_keys = [k for k in model_output_dict.keys() if (k != 'seg_logits' and k != 'teacher_logits')]
             for key in self.model_output_keys:
                 self.trainer.storage.put_scalar(key, model_output_dict[key].item())
 
@@ -139,15 +141,16 @@ class InformationWriter(HookBase):
 
 @HOOKS.register_module()
 class CheckpointSaver(HookBase):
-    def __init__(self, save_freq=None, evaluator_every_n_epochs=None):
+    def __init__(self, save_freq=None, evaluator_every_n_steps=None):
         self.save_freq = save_freq  # None or int, None indicate only save model last
-        self.evaluator_every_n_epochs = evaluator_every_n_epochs
+        self.evaluator_every_n_steps = evaluator_every_n_steps
+        self.step_count = 0
 
-    def after_epoch(self):
-        self.trainer.best_metric_value = -1
+    def after_step(self):
+        self.step_count += 1
         if is_main_process():
             is_best = False
-            if self.trainer.cfg.evaluate and (self.trainer.epoch + 1) % self.evaluator_every_n_epochs == 0:
+            if self.trainer.cfg.evaluate and self.evaluator_every_n_steps and self.step_count % self.evaluator_every_n_steps == 0:
                 current_metric_value = self.trainer.comm_info["current_metric_value"]
                 current_metric_name = self.trainer.comm_info["current_metric_name"]
                 if current_metric_value > self.trainer.best_metric_value:
@@ -164,40 +167,36 @@ class CheckpointSaver(HookBase):
                     )
                 )
 
-            filename = os.path.join(
-                self.trainer.cfg.save_path, "model", "model_last.pth"
-            )
-            self.trainer.logger.info("Saving checkpoint to: " + filename)
-            torch.save(
-                {
-                    "epoch": self.trainer.epoch + 1,
-                    "state_dict": self.trainer.model.state_dict(),
-                    "optimizer": self.trainer.optimizer.state_dict(),
-                    "scheduler": self.trainer.scheduler.state_dict(),
-                    "scaler": (
-                        self.trainer.scaler.state_dict()
-                        if self.trainer.cfg.enable_amp
-                        else None
-                    ),
-                    "best_metric_value": self.trainer.best_metric_value,
-                },
-                filename + ".tmp",
-            )
-            os.replace(filename + ".tmp", filename)
-            if is_best:
-                shutil.copyfile(
-                    filename,
-                    os.path.join(self.trainer.cfg.save_path, "model", "model_best.pth"),
+                filename = os.path.join(
+                    self.trainer.cfg.save_path, "model", "model_last.pth"
                 )
-            if self.save_freq and (self.trainer.epoch + 1) % self.save_freq == 0:
-                shutil.copyfile(
-                    filename,
-                    os.path.join(
-                        self.trainer.cfg.save_path,
-                        "model",
-                        f"epoch_{self.trainer.epoch + 1}.pth",
-                    ),
+                self.trainer.logger.info("Saving checkpoint to: " + filename)
+                torch.save(
+                    {
+                        "epoch": self.trainer.epoch + 1,
+                        "state_dict": self.trainer.model.state_dict(),
+                        "optimizer": self.trainer.optimizer.state_dict(),
+                        "scheduler": self.trainer.scheduler.state_dict(),
+                        "scaler": self.trainer.scaler.state_dict() if getattr(self.trainer, "scaler", None) is not None else None,
+                        "best_metric_value": self.trainer.best_metric_value,
+                    },
+                    filename + ".tmp",
                 )
+                os.replace(filename + ".tmp", filename)
+                if is_best:
+                    shutil.copyfile(
+                        filename,
+                        os.path.join(self.trainer.cfg.save_path, "model", "model_best.pth"),
+                    )
+                if self.save_freq and self.step_count % self.save_freq == 0:
+                    shutil.copyfile(
+                        filename,
+                        os.path.join(
+                            self.trainer.cfg.save_path,
+                            "model",
+                            f"iter_{self.step_count}.pth",
+                        ),
+                    )
 
 
 @HOOKS.register_module()
@@ -240,9 +239,10 @@ class CheckpointLoader(HookBase):
                 )
                 self.trainer.start_epoch = checkpoint["epoch"]
                 self.trainer.best_metric_value = checkpoint["best_metric_value"]
+
                 self.trainer.optimizer.load_state_dict(checkpoint["optimizer"])
                 self.trainer.scheduler.load_state_dict(checkpoint["scheduler"])
-                if self.trainer.cfg.enable_amp:
+                if self.trainer.cfg.enable_amp and checkpoint.get("scaler", None) is not None:
                     self.trainer.scaler.load_state_dict(checkpoint["scaler"])
         else:
             self.trainer.logger.info(f"No weight found at: {self.trainer.cfg.weight}")
@@ -251,11 +251,14 @@ class CheckpointLoader(HookBase):
 class CheckpointSaverIteration(HookBase):
     def __init__(self, save_freq=None):
         self.save_freq = save_freq  # None or int, None indicate only save model last
+        self.step_count = 0
 
     def after_step(self):
-        if is_main_process() and self.save_freq and self.trainer.comm_info["iter"] % self.save_freq == 0:
+        self.step_count += 1
+        if is_main_process() and self.save_freq and self.step_count % self.save_freq == 0:
+            self.trainer.logger.info(f"Saving checkpoint at step {self.trainer.comm_info['iter']}, {self.trainer.comm_info['iter']} % {self.save_freq} == 0?")
             is_best = False
-            if self.trainer.cfg.evaluate:
+            if self.trainer.cfg.evaluate and "current_metric_value" in self.trainer.comm_info.keys():
                 current_metric_value = self.trainer.comm_info["current_metric_value"]
                 current_metric_name = self.trainer.comm_info["current_metric_name"]
                 if current_metric_value > self.trainer.best_metric_value:
@@ -282,11 +285,7 @@ class CheckpointSaverIteration(HookBase):
                     "state_dict": self.trainer.model.state_dict(),
                     "optimizer": self.trainer.optimizer.state_dict(),
                     "scheduler": self.trainer.scheduler.state_dict(),
-                    "scaler": (
-                        self.trainer.scaler.state_dict()
-                        if self.trainer.cfg.enable_amp
-                        else None
-                    ),
+                    "scaler": self.trainer.scaler.state_dict() if self.trainer.cfg.enable_amp else None,
                     "best_metric_value": self.trainer.best_metric_value,
                 },
                 filename + ".tmp",
@@ -297,13 +296,13 @@ class CheckpointSaverIteration(HookBase):
                     filename,
                     os.path.join(self.trainer.cfg.save_path, "model", "model_best.pth"),
                 )
-            if self.save_freq and (self.trainer.comm_info["iter"] + 1) % self.save_freq == 0:
+            if self.save_freq and self.step_count % self.save_freq == 0:
                 shutil.copyfile(
                     filename,
                     os.path.join(
                         self.trainer.cfg.save_path,
                         "model",
-                        f"iter_{self.trainer.comm_info['iter'] + 1}.pth",
+                        f"iter_{self.step_count}.pth",
                     ),
                 )
 
@@ -380,6 +379,7 @@ class RuntimeProfiler(HookBase):
         warm_up=2,
         sort_by="cuda_time_total",
         row_limit=30,
+        memory=True,
     ):
         self.forward = forward
         self.backward = backward
@@ -387,10 +387,12 @@ class RuntimeProfiler(HookBase):
         self.warm_up = warm_up
         self.sort_by = sort_by
         self.row_limit = row_limit
-
+        self.memory = memory
     def before_train(self):
         self.trainer.logger.info("Profiling runtime ...")
         from torch.profiler import profile, record_function, ProfilerActivity
+        if self.memory:
+            torch.cuda.memory._record_memory_history()
 
         for i, input_dict in enumerate(self.trainer.train_loader):
             if i == self.warm_up + 1:
@@ -403,7 +405,7 @@ class RuntimeProfiler(HookBase):
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                     record_shapes=True,
                     profile_memory=True,
-                    with_stack=True,
+                    with_stack=False,
                 ) as forward_prof:
                     with record_function("model_inference"):
                         output_dict = self.trainer.model(input_dict)
@@ -415,7 +417,7 @@ class RuntimeProfiler(HookBase):
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                     record_shapes=True,
                     profile_memory=True,
-                    with_stack=True,
+                    with_stack=False,
                 ) as backward_prof:
                     with record_function("model_inference"):
                         loss.backward()
@@ -444,6 +446,11 @@ class RuntimeProfiler(HookBase):
             )
             backward_prof.export_chrome_trace(
                 os.path.join(self.trainer.cfg.save_path, "backward_trace.json")
+            )
+
+        if self.memory:
+            torch.cuda.memory._dump_snapshot(
+                os.path.join(self.trainer.cfg.save_path, "memory_snapshot.pickle")
             )
         if self.interrupt:
             sys.exit(0)
@@ -523,14 +530,119 @@ class RuntimeProfilerV2(HookBase):
 
 
 @HOOKS.register_module()
+class WeightDecayExclusion(HookBase):
+    """
+    Organizes optimizer parameter groups to handle both layer-wise learning rates
+    and parameter-specific weight decay exclusions (bias, norm, gamma parameters).
+    """
+    def __init__(
+        self,
+        exclude_bias_from_wd=True,
+        exclude_norm_from_wd=True,
+        exclude_gamma_from_wd=True,
+        exclude_token_from_wd=True,
+        exclude_ndim_1_from_wd=True,
+    ):
+        self.exclude_bias_from_wd = exclude_bias_from_wd
+        self.exclude_norm_from_wd = exclude_norm_from_wd
+        self.exclude_gamma_from_wd = exclude_gamma_from_wd
+        self.exclude_token_from_wd = exclude_token_from_wd
+        self.exclude_ndim_1_from_wd = exclude_ndim_1_from_wd
+    def _should_exclude_from_wd(self, name, param):
+        """Check if parameter should be excluded from weight decay"""
+        if self.exclude_bias_from_wd and name.endswith('.bias'):
+            return True
+        if self.exclude_norm_from_wd and 'norm' in name.lower():
+            return True
+        if self.exclude_gamma_from_wd and 'gamma' in name.lower():
+            return True
+        if self.exclude_token_from_wd and 'token' in name.lower():
+            return True
+        if self.exclude_ndim_1_from_wd and param.ndim == 1:
+            return True
+        return False
+
+    def before_train(self):
+        """Reorganize optimizer parameter groups to handle weight decay exclusions"""
+        model = self.trainer.model
+        if hasattr(model, 'module'):  # DDP case
+            model = model.module
+
+        # Get original parameter groups configuration
+        original_groups = self.trainer.optimizer.param_groups.copy()
+        
+        # Create new parameter groups
+        new_param_groups = []
+        
+        for group in original_groups:
+            # Split this group into two: with and without weight decay
+            wd_params = []
+            no_wd_params = []
+            
+            for param in group['params']:
+                # Find parameter name
+                param_name = None
+                for name, model_param in model.named_parameters():
+                    if model_param is param:
+                        param_name = name
+                        break
+                
+                if param_name and self._should_exclude_from_wd(param_name, param):
+                    no_wd_params.append(param)
+                else:
+                    wd_params.append(param)
+            
+            # Create group with weight decay if there are parameters
+            if wd_params:
+                wd_group = group.copy()
+                wd_group['params'] = wd_params
+                wd_group['apply_wd'] = True  # Mark for weight decay scheduler
+                new_param_groups.append(wd_group)
+            
+            # Create group without weight decay if there are parameters
+            if no_wd_params:
+                no_wd_group = group.copy()
+                no_wd_group['params'] = no_wd_params
+                no_wd_group['weight_decay'] = 0.0
+                no_wd_group['apply_wd'] = False  # Mark to skip weight decay scheduler
+                new_param_groups.append(no_wd_group)
+        
+        # Update optimizer with new parameter groups
+        self.trainer.optimizer.param_groups = new_param_groups
+        
+        self.trainer.logger.info(f"Reorganized optimizer into {len(new_param_groups)} parameter groups")
+        
+        # Log parameter counts for debugging
+        wd_count = sum(len(g['params']) for g in new_param_groups if g.get('apply_wd', True))
+        no_wd_count = sum(len(g['params']) for g in new_param_groups if not g.get('apply_wd', True))
+        self.trainer.logger.info(f"Parameter groups with weight decay: {wd_count}")
+        self.trainer.logger.info(f"Parameter groups without weight decay: {no_wd_count}")
+                
+        # print each parameter group with the first k and then a [...], and the last k, and show apply_wd
+        k = 1
+        param_to_name = {v: k for k, v in model.named_parameters()}
+        for i, group in enumerate(new_param_groups):
+            apply_wd = group.get('apply_wd', True)
+            param_names = [param_to_name.get(p, "<unnamed>") for p in group['params']]
+            if len(param_names) > 2 * k:
+                shown = param_names[:k] + ["..."] + param_names[-k:]
+            else:
+                shown = param_names
+            self.trainer.logger.info(
+                f"Parameter group {i} (apply_wd={apply_wd}): {shown}"
+            )
+
+@HOOKS.register_module()
 class WeightDecaySchedular(HookBase):
     def __init__(
         self,
         base_value=0.04,
         final_value=0.2,
+        warmup_ratio=1.0,
     ):
         self.base_value = base_value
         self.final_value = final_value
+        self.warmup_ratio = warmup_ratio
         self.scheduler = None
 
     def before_train(self):
@@ -538,17 +650,19 @@ class WeightDecaySchedular(HookBase):
         self.scheduler = CosineScheduler(
             base_value=self.base_value,
             final_value=self.final_value,
-            total_iters=self.trainer.cfg.scheduler.total_steps,
+            total_iters=self.trainer.cfg.scheduler.total_steps * self.warmup_ratio,
         )
         self.scheduler.iter = curr_step
 
     def before_step(self):
         wd = self.scheduler.step()
         for param_group in self.trainer.optimizer.param_groups:
-            param_group["weight_decay"] = wd
+            # Only apply scheduled weight decay to groups marked for it
+            if param_group.get('apply_wd', True):
+                param_group["weight_decay"] = wd
+            # Groups with apply_wd=False keep their original weight_decay (should be 0.0)
         if self.trainer.writer is not None:
             self.trainer.writer.add_scalar("params/wd", wd, self.scheduler.iter)
-
 
 @HOOKS.register_module()
 class GarbageHandler(HookBase):
@@ -577,3 +691,1167 @@ class GarbageHandler(HookBase):
     def after_train(self):
         gc.collect()
         torch.cuda.empty_cache()
+
+@HOOKS.register_module()
+class GradientNormLogger(HookBase):
+    """
+    Hook to log gradient norms to Weights & Biases (wandb).
+    
+    This hook computes the gradient norm of model parameters and logs it to wandb
+    after each training step. It supports different norm types (L1, L2, etc.) and
+    can optionally log per-layer gradient norms for detailed monitoring.
+    
+    Args:
+        norm_type (float): Type of norm to compute (default: 2.0 for L2 norm)
+        log_per_layer (bool): Whether to log gradient norms for individual layers (default: False)
+        log_frequency (int): Log gradient norms every N steps (default: 1)
+        prefix (str): Prefix for wandb logging keys (default: "grad_norm")
+    """
+    
+    def __init__(self, norm_type=2.0, log_per_layer=False, log_frequency=1, prefix="grad_norm"):
+        self.norm_type = norm_type
+        self.log_per_layer = log_per_layer
+        self.log_frequency = log_frequency
+        self.prefix = prefix
+        self.step_count = 0
+    
+    def _compute_grad_norm(self, parameters, norm_type=2.0):
+        """Compute gradient norm for given parameters."""
+        if isinstance(parameters, torch.Tensor):
+            parameters = [parameters]
+        
+        grads = [p.grad for p in parameters if p.grad is not None]
+        if len(grads) == 0:
+            return torch.tensor(0.0)
+        
+        if norm_type == float('inf'):
+            total_norm = max(g.abs().max() for g in grads)
+        else:
+            total_norm = torch.norm(
+                torch.stack([torch.norm(g, norm_type) for g in grads]), 
+                norm_type
+            )
+        
+        return total_norm
+    
+    def after_step(self):
+        """Log gradient norms after each training step."""
+        self.step_count += 1
+        
+        # Only log at specified frequency
+        if self.step_count % self.log_frequency != 0:
+            return
+        
+        # Only log if wandb writer is available
+        if not hasattr(self.trainer, 'writer') or self.trainer.writer is None:
+            return
+        
+        # Check if we're using wandb (not tensorboard)
+        if not hasattr(self.trainer.writer, 'add_scalar'):
+            return
+        
+        # Get current iteration for logging
+        current_iter = self.trainer.comm_info.get("iter", 0) + 1
+        current_epoch = self.trainer.epoch + 1
+        global_step = (current_epoch - 1) * len(self.trainer.train_loader) + current_iter
+        
+        # Compute total gradient norm
+        total_grad_norm = self._compute_grad_norm(
+            self.trainer.model.parameters(), 
+            self.norm_type
+        )
+        
+        
+        # Log total gradient norm
+        self.trainer.writer.add_scalar(
+            f"{self.prefix}/total", 
+            total_grad_norm.item(), 
+            global_step
+        )
+        
+        # Optionally log per-layer gradient norms
+        if self.log_per_layer:
+            self._log_per_layer_grad_norms(global_step)
+    
+    def _log_per_layer_grad_norms(self, global_step):
+        """Log gradient norms for individual layers."""
+        # Get model without DDP wrapper if present
+        model = self.trainer.model
+        if hasattr(model, 'module'):
+            model = model.module
+        
+        for name, param in model.named_parameters():
+            if param.grad is not None:
+                grad_norm = torch.norm(param.grad, self.norm_type)
+                # Clean up layer name for wandb logging
+                clean_name = name.replace('.', '_')
+                self.trainer.writer.add_scalar(
+                    f"{self.prefix}/layers/{clean_name}", 
+                    grad_norm.item(), 
+                    global_step
+                )
+    
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(norm_type={self.norm_type}, "
+                f"log_per_layer={self.log_per_layer}, "
+                f"log_frequency={self.log_frequency}, "
+                f"prefix='{self.prefix}')")
+
+
+DTYPE_TO_TORCH_DTYPE = {
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+    "bfloat16": torch.bfloat16,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+}
+
+@HOOKS.register_module()
+class DtypeOverrider(HookBase):
+    """
+    Hook that forces specific layers to use a specified dtype for computation.
+    
+    This hook can:
+    1. Override forward methods to force computation in a specific dtype
+    2. Register forward/backward hooks to convert parameters/gradients
+    
+    This is particularly useful for forcing fp32 computation in precision-sensitive
+    layers like LayerNorm, even when using mixed precision training.
+    
+    Args:
+        patterns (list): List of regex patterns to match layer names
+        class_patterns (list): List of regex patterns to match class names
+        dtype (torch.dtype): Data type to use for computation (default: torch.float32)
+        methods_to_override (list): List of methods to override (default: ['forward'])
+        override_parameters (bool): Whether to override parameters as well (default: False)
+        verbose (bool): Whether to log detailed information about overridden layers
+        check_interval (int): How often to check if parameters need to be cast back (default: 10)
+    
+    Example usage:
+        hooks = [
+            dict(type='DtypeOverrider',
+                 patterns=['layer_norm', 'LayerNorm', 'norm'],
+                 dtype=torch.float32,
+                 override_parameters=True,
+                 verbose=True)
+        ]
+    """
+    
+    def __init__(
+        self, 
+        patterns=None, 
+        class_patterns=None,
+        dtype="float32", 
+        methods_to_override=None,
+        override_parameters=False,
+        verbose=False,
+        check_interval=10
+    ):
+        self.patterns = patterns or []
+        self.class_patterns = class_patterns or []
+        self.dtype = DTYPE_TO_TORCH_DTYPE[dtype]
+        self.methods_to_override = methods_to_override or ["forward"]
+        self.override_parameters = override_parameters
+        self.verbose = verbose
+        self.check_interval = check_interval
+        self.overridden_layers = []
+        self.overridden_params = []
+        self.step_counter = 0
+        self.param_original_dtypes = {}
+    
+    def before_train(self):
+        """Apply dtype overriding before training starts."""
+        self.trainer.logger.info(f"Overriding dtype to {self.dtype} for layers matching: {self.patterns}")
+        self._override_layers(self.trainer.model)
+        
+        if self.verbose:
+            self.trainer.logger.info(f"Overridden {len(self.overridden_layers)} layers to use {self.dtype}:")
+            for name in self.overridden_layers:
+                self.trainer.logger.info(f"  - {name}")
+            
+            if self.override_parameters:
+                self.trainer.logger.info(f"Overridden {len(self.overridden_params)} parameters to use {self.dtype}")
+    
+    def _should_override(self, name, module):
+        """Check if this module should be overridden based on name or class."""
+        # Check if module name matches any pattern
+        name_match = any(re.search(pattern, name) for pattern in self.patterns)
+        
+        # Check if class name matches any pattern
+        class_match = any(re.search(pattern, module.__class__.__name__) for pattern in self.class_patterns)
+        
+        return name_match or class_match
+    
+    def _override_layers(self, module, prefix=''):
+        """Recursively override layer methods and parameters to force dtype."""
+        for name, child in module.named_children():
+            full_name = f"{prefix}.{name}" if prefix else name
+            
+            # Check if this layer should be overridden
+            if self._should_override(full_name, child):
+                # Override specified methods
+                for method_name in self.methods_to_override:
+                    if hasattr(child, method_name):
+                        if self.verbose:
+                            self.trainer.logger.info(f"Wrapping {full_name}.{method_name} to force {self.dtype}")
+                        original_method = getattr(child, method_name)
+                        
+                        # Create a wrapped method that forces dtype
+                        wrapped_method = self._make_dtype_wrapper(original_method, self.dtype)
+                        
+                        # Replace the original method
+                        setattr(child, method_name, wrapped_method)
+                        
+                        self.overridden_layers.append(f"{full_name}.{method_name}")
+                
+                # Override parameters if requested
+                if self.override_parameters:
+                    for param_name, param in child.named_parameters(recurse=False):
+                        param_full_name = f"{full_name}.{param_name}"
+                        
+                        if param.dtype != self.dtype:
+                            if self.verbose:
+                                self.trainer.logger.info(f"Overriding {param_full_name} to {self.dtype}")
+                            self.param_original_dtypes[param_full_name] = param.data.dtype
+                            param.data = param.data.to(self.dtype)
+                            self.overridden_params.append(param_full_name)
+            
+            # Recursively apply to child modules
+            self._override_layers(child, full_name)
+    
+    def _make_dtype_wrapper(self, original_method, dtype):
+        """Create a wrapper function that forces computation in specified dtype."""
+        def wrapped_method(*args, **kwargs):
+            # Handle different argument patterns for different methods
+            if args and isinstance(args[0], torch.Tensor):
+                # Most common case: first arg is input tensor
+                orig_dtype = args[0].dtype
+                args_cast = [args[0].to(dtype)] + list(args[1:])
+                output = original_method(*args_cast, **kwargs)
+                
+                # Convert output back to original dtype
+                if isinstance(output, torch.Tensor):
+                    output = output.to(orig_dtype)
+                elif isinstance(output, tuple):
+                    output = tuple(x.to(orig_dtype) if isinstance(x, torch.Tensor) else x for x in output)
+                elif isinstance(output, list):
+                    output = [x.to(orig_dtype) if isinstance(x, torch.Tensor) else x for x in output]
+                
+                return output
+            else:
+                # If no tensor input, just call original method
+                return original_method(*args, **kwargs)
+                
+        return wrapped_method
+    
+    def __repr__(self):
+        patterns_str = ', '.join(self.patterns)
+        return (f"{self.__class__.__name__}(patterns=[{patterns_str}], "
+                f"dtype={self.dtype})")
+
+
+@HOOKS.register_module()
+class LogitEntropyLogger(HookBase):
+    """
+    Hook to calculate and log entropy of teacher logits using Sonata's temperature schedule.
+    
+    This hook computes the entropy of teacher logits (after softmax) to help monitor
+    the confidence and uncertainty of model predictions during training.
+    High entropy indicates uncertain predictions, while low entropy indicates confident predictions.
+    
+    Args:
+        logits_key (str): Key in model output dict to find the teacher logits (default: "teacher_logits")
+        log_frequency (int): How often to log entropy values (default: 1)
+        prefix (str): Prefix for logging keys (default: "entropy")
+        reduction (str): How to reduce entropy values ('mean', 'none', etc.) (default: 'mean')
+        log_per_class (bool): Whether to log per-class entropy (default: False)
+        default_temperature (float): Default temperature to use if Sonata not found (default: 0.07)
+    """
+    
+    def __init__(
+        self,
+        logits_key="teacher_logits",
+        log_frequency=1,
+        prefix="entropy",
+        reduction='mean',
+        log_per_class=False,
+        default_temperature=0.07
+    ):
+        self.logits_key = logits_key
+        self.log_frequency = log_frequency
+        self.prefix = prefix
+        self.reduction = reduction
+        self.log_per_class = log_per_class
+        self.default_temperature = default_temperature
+        self.step_count = 0
+        self.sonata_model = None
+    
+    def before_train(self):
+        """Initialize entropy tracking and find Sonata model."""
+        self.trainer.logger.info(f"Logging entropy of '{self.logits_key}' with prefix '{self.prefix}'")
+        
+        # Find Sonata module in the model
+        if hasattr(self.trainer.model, 'module'):
+            model = self.trainer.model.module  # Unwrap DDP
+        else:
+            model = self.trainer.model
+            
+        # Look for Sonata module
+        if hasattr(model, 'sonata'):
+            self.sonata_model = model.sonata
+            self.trainer.logger.info(f"Found Sonata model for temperature scheduling")
+        elif isinstance(model, nn.ModuleDict) and 'sonata' in model:
+            self.sonata_model = model['sonata']
+            self.trainer.logger.info(f"Found Sonata model in ModuleDict for temperature scheduling")
+        elif hasattr(model, '__class__') and 'Sonata' in model.__class__.__name__:
+            self.sonata_model = model
+            self.trainer.logger.info(f"Model itself is a Sonata model")
+        else:
+            self.trainer.logger.warning(f"Couldn't find Sonata model, using default temperature: {self.default_temperature}")
+    
+    def _get_sonata_temperature(self):
+        """Get the current temperature from Sonata model."""
+        if self.sonata_model is not None and hasattr(self.sonata_model, 'teacher_temp'):
+            return self.sonata_model.teacher_temp
+        return self.default_temperature
+    
+    def _calculate_entropy(self, logits):
+        """Calculate entropy of probability distribution from logits."""
+        # Get temperature from Sonata model
+        temperature = self._get_sonata_temperature()
+        
+        # Log temperature if writer is available
+        if hasattr(self.trainer, 'writer') and self.trainer.writer is not None:
+            current_iter = self.trainer.comm_info.get("iter", 0) + 1
+            current_epoch = self.trainer.epoch + 1
+            global_step = (current_epoch - 1) * len(self.trainer.train_loader) + current_iter
+            self.trainer.writer.add_scalar(f"{self.prefix}/temperature", temperature, global_step)
+        
+        # Apply temperature scaling and softmax to get probabilities
+        probs = torch.nn.functional.softmax(logits / temperature, dim=-1)
+        
+        # Calculate entropy: -sum(p * log(p))
+        # Add small epsilon to avoid log(0)
+        entropy = -torch.sum(probs * torch.log(probs + 1e-10), dim=-1)
+        
+        if self.reduction == 'mean':
+            return entropy.mean()
+        elif self.reduction == 'sum':
+            return entropy.sum()
+        else:
+            return entropy
+    
+    def after_step(self):
+        """Calculate and log entropy after each step."""
+        self.step_count += 1
+        
+        if self.step_count % self.log_frequency != 0:
+            return
+            
+        # Check if model output contains the logits key
+        if (not hasattr(self.trainer, 'comm_info') or 
+            "model_output_dict" not in self.trainer.comm_info or
+            self.logits_key not in self.trainer.comm_info["model_output_dict"]):
+            return
+            
+        # Get logits from model output
+        logits = self.trainer.comm_info["model_output_dict"][self.logits_key]
+        
+        # Calculate entropy
+        entropy = self._calculate_entropy(logits)
+        
+        # Add temperature to model output for other hooks/modules
+        self.trainer.comm_info["model_output_dict"]["temperature"] = self._get_sonata_temperature()
+        
+        # Log to storage for console output
+        if isinstance(entropy, torch.Tensor) and entropy.numel() == 1:
+            entropy_val = entropy.item()
+            self.trainer.storage.put_scalar(f"{self.prefix}", entropy_val)
+            
+            # Add to iteration info
+            if "iter_info" in self.trainer.comm_info:
+                self.trainer.comm_info["iter_info"] += f"{self.prefix}: {entropy_val:.4f} "
+        
+        # Log to tensorboard/wandb if available
+        if hasattr(self.trainer, 'writer') and self.trainer.writer is not None:
+            current_iter = self.trainer.comm_info.get("iter", 0) + 1
+            current_epoch = self.trainer.epoch + 1
+            global_step = (current_epoch - 1) * len(self.trainer.train_loader) + current_iter
+            
+            self.trainer.writer.add_scalar(
+                f"train_batch/{self.prefix}", 
+                entropy.item() if entropy.numel() == 1 else entropy.mean().item(),
+                global_step
+            )
+            
+            # Log per-class entropy if requested and entropy is not already reduced
+            if self.log_per_class and self.reduction == 'none' and entropy.dim() > 0:
+                for i, ent in enumerate(entropy.mean(dim=0)):
+                    self.trainer.writer.add_scalar(
+                        f"train_batch/{self.prefix}_class_{i}", 
+                        ent.item(),
+                        global_step
+                    )
+    
+    def after_epoch(self):
+        """Log epoch average entropy."""
+        if hasattr(self.trainer, 'writer') and self.trainer.writer is not None:
+            if hasattr(self.trainer.storage, 'history') and self.prefix in self.trainer.storage.history():
+                avg_entropy = self.trainer.storage.history(self.prefix).avg
+                self.trainer.writer.add_scalar(
+                    f"train/{self.prefix}",
+                    avg_entropy,
+                    self.trainer.epoch + 1
+                )
+    
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(logits_key='{self.logits_key}', "
+                f"prefix='{self.prefix}')")
+
+
+@HOOKS.register_module()
+class PrototypeUsageLogger(HookBase):
+    """
+    Hook to monitor prototype utilization in clustering/tokenization models like Sonata.
+    
+    This hook tracks:
+    1. How many prototypes are actually being used (by looking at argmax assignments)
+    2. What percentage of prototypes are unused
+    3. How many tokens are assigned to each active prototype on average
+    
+    Args:
+        log_frequency (int): How often to log prototype usage (default: 10)
+        prefix (str): Prefix for logging keys (default: "prototypes")
+    """
+    
+    def __init__(
+        self,
+        log_frequency=10,
+        prefix="prototypes"
+    ):
+        self.log_frequency = log_frequency
+        self.prefix = prefix
+        self.hook_handles = []
+        self._step_counters = {}
+    
+    def before_train(self):
+        """Register hooks on Sonata heads to capture prototype usage."""
+        self.trainer.logger.info(f"Monitoring prototype usage with prefix '{self.prefix}'")
+        
+        # Access the model (unwrap DDP if needed)
+        if hasattr(self.trainer.model, 'module'):
+            model = self.trainer.model.module
+        else:
+            model = self.trainer.model
+            
+        # Register hooks on the model
+        self._register_hooks(model)
+    
+    def _register_hooks(self, model):
+        """Register hooks on Sonata heads to capture prototype usage."""
+        # Clear previous hooks
+        for handle in self.hook_handles:
+            handle.remove()
+        self.hook_handles = []
+        
+        # Find Sonata module
+        sonata_module = None
+        if hasattr(model, 'sonata'):
+            sonata_module = model.sonata
+        elif isinstance(model, torch.nn.ModuleDict) and 'sonata' in model:
+            sonata_module = model['sonata']
+        elif hasattr(model, '__class__') and 'Sonata' in model.__class__.__name__:
+            sonata_module = model
+            
+        if not sonata_module:
+            self.trainer.logger.warning("Could not find Sonata module for prototype monitoring")
+            return
+            
+        # Register hooks on teacher heads
+        if hasattr(sonata_module, 'teacher') and isinstance(sonata_module.teacher, torch.nn.ModuleDict):
+            for head_name, head in sonata_module.teacher.items():
+                if 'head' in head_name.lower():
+                    self.trainer.logger.info(f"Registering prototype monitor on {head_name}")
+                    hook = head.register_forward_hook(self._prototype_stats_hook(f"teacher/{head_name}"))
+                    self.hook_handles.append(hook)
+                    
+        # Register hooks on student heads
+        if hasattr(sonata_module, 'student') and isinstance(sonata_module.student, torch.nn.ModuleDict):
+            for head_name, head in sonata_module.student.items():
+                if 'head' in head_name.lower():
+                    self.trainer.logger.info(f"Registering prototype monitor on {head_name}")
+                    hook = head.register_forward_hook(self._prototype_stats_hook(f"student/{head_name}"))
+                    self.hook_handles.append(hook)
+    
+    def _prototype_stats_hook(self, name):
+        """Create a forward hook that calculates prototype statistics."""
+        def hook_fn(module, input, output):
+            # Skip if no output
+            if output is None:
+                return
+                
+            # Initialize counter for this module if it doesn't exist
+            if name not in self._step_counters:
+                self._step_counters[name] = 0
+                
+            # Increment counter
+            self._step_counters[name] += 1
+            
+            # Only process on certain steps
+            if self._step_counters[name] % self.log_frequency != 0:
+                return
+            
+            # Calculate statistics
+            if isinstance(output, tuple):
+                stats = {}
+                for i, o in enumerate(output):
+                    stats[f"output_{i}"] = self._get_stats(o)
+            else:
+                stats = self._get_stats(output)
+
+            # Log to tensorboard/wandb if available
+            if hasattr(self.trainer, 'writer') and self.trainer.writer is not None:
+                import wandb
+                global_step = wandb.run.step
+                
+                # Log metrics
+                for stat_name, stat_value in stats.items():
+                    if isinstance(stat_value, dict):
+                        for k, v in stat_value.items():
+                            self.trainer.writer.add_scalar(
+                                f"{self.prefix}/{name}/{stat_name}/{k}", 
+                                v,
+                                global_step
+                            )
+                    else:
+                        self.trainer.writer.add_scalar(
+                            f"{self.prefix}/{name}/{stat_name}", 
+                            stat_value,
+                            global_step
+                        )
+        
+        return hook_fn
+
+    def _get_stats(self, output):
+        """Calculate statistics from output."""
+        with torch.no_grad():
+            # Get assignments by taking argmax of logits
+            assignments = output.argmax(dim=-1)  # (tokens,)
+            
+            # Count unique prototypes used
+            unique_prototypes = torch.unique(assignments)
+            used_count = unique_prototypes.numel()
+            
+            # Total number of prototypes
+            total_prototypes = output.shape[-1]
+            
+            # Calculate usage metrics
+            unused_count = total_prototypes - used_count
+            unused_percent = (unused_count / total_prototypes) * 100
+            
+            # Calculate tokens per prototype (average)
+            tokens_per_prototype = assignments.numel() / used_count if used_count > 0 else 0
+            
+            # Calculate entropy of assignment distribution
+            counts = torch.bincount(assignments, minlength=total_prototypes)
+            probs = counts.float() / counts.sum()
+            entropy = -torch.sum(probs * torch.log(probs + 1e-10))
+            
+            # Create stats dictionary
+            stats = {
+                "used_count": used_count,
+                "total_count": total_prototypes,
+                "unused_percent": unused_percent,
+                "tokens_per_prototype": tokens_per_prototype,
+                "assignment_entropy": entropy.item()
+            }
+        return stats
+    
+    def after_train(self):
+        """Clean up hooks when training is done."""
+        for handle in self.hook_handles:
+            handle.remove()
+    
+    def __repr__(self):
+        return f"{self.__class__.__name__}(log_frequency={self.log_frequency}, prefix='{self.prefix}')"
+
+
+@HOOKS.register_module()
+class FeatureStdMonitor(HookBase):
+    """
+    Hook to monitor the standard deviation of feature vectors in student and teacher models.
+    
+    This is useful for tracking feature collapse and ensuring features remain diverse
+    during training. The hook uses forward hooks to compute stats directly during
+    the forward pass, avoiding storing large feature tensors in memory.
+    
+    Args:
+        log_frequency (int): How often to log feature statistics (default: 10)
+        prefix (str): Prefix for logging keys (default: "feature_std")
+        monitor_student (bool): Whether to monitor student model features (default: True)
+        monitor_teacher (bool): Whether to monitor teacher model features (default: True)
+        track_channels (bool): Whether to track per-channel statistics (default: False)
+    """
+    
+    def __init__(
+        self,
+        log_frequency=10,
+        prefix="feature_std",
+        monitor_student=True,
+        monitor_teacher=True,
+        track_channels=False
+    ):
+        self.log_frequency = log_frequency
+        self.prefix = prefix
+        self.monitor_student = monitor_student
+        self.monitor_teacher = monitor_teacher
+        self.track_channels = track_channels
+        self.step_count = 0
+        self.hook_handles = []
+    
+    def before_train(self):
+        """Register forward hooks to capture feature statistics."""
+        self.trainer.logger.info(f"Monitoring feature statistics with prefix '{self.prefix}'")
+        
+        # Access the model (unwrap DDP if needed)
+        if hasattr(self.trainer.model, 'module'):
+            model = self.trainer.model.module
+        else:
+            model = self.trainer.model
+            
+        # Find Sonata modules to monitor
+        self._register_sonata_hooks(model)
+    
+    def _register_sonata_hooks(self, model):
+        """Register hooks on student and teacher modules to capture feature stats."""
+        # Clear previous hooks
+        for handle in self.hook_handles:
+            handle.remove()
+        self.hook_handles = []
+        
+        # Check if model is Sonata or contains Sonata
+        sonata_module = None
+        if hasattr(model, 'sonata'):
+            sonata_module = model.sonata
+        elif isinstance(model, torch.nn.ModuleDict) and 'sonata' in model:
+            sonata_module = model['sonata']
+        elif hasattr(model, '__class__') and 'Sonata' in model.__class__.__name__:
+            sonata_module = model
+            
+        if not sonata_module:
+            self.trainer.logger.warning("Could not find Sonata module for feature monitoring")
+            return
+        
+        # Register hooks on teacher backbone
+        if self.monitor_teacher and hasattr(sonata_module, 'teacher') and 'backbone' in sonata_module.teacher:
+            self.trainer.logger.info(f"Registering feature monitor on teacher backbone")
+            hook = sonata_module.teacher['backbone'].register_forward_hook(
+                self._feature_stats_hook('teacher')
+            )
+            self.hook_handles.append(hook)
+        
+        # Register hooks on student backbone
+        if self.monitor_student and hasattr(sonata_module, 'student') and 'backbone' in sonata_module.student:
+            self.trainer.logger.info(f"Registering feature monitor on student backbone")
+            hook = sonata_module.student['backbone'].register_forward_hook(
+                self._feature_stats_hook('student')
+            )
+            self.hook_handles.append(hook)
+    
+    def _feature_stats_hook(self, module_name):
+        """Create a forward hook function that captures feature statistics."""
+        def hook_fn(module, input, output):
+            # Only process on certain steps
+            if not hasattr(self, '_step_counter'):
+                self._step_counter = {}
+            if module_name not in self._step_counter:
+                self._step_counter[module_name] = 0
+            
+            self._step_counter[module_name] += 1
+            if self._step_counter[module_name] % self.log_frequency != 0:
+                return
+            
+            # Get features from output (assuming Point structure or tensor)
+            if hasattr(output, 'feat'):
+                features = output.feat
+            elif isinstance(output, torch.Tensor):
+                features = output
+            else:
+                return
+                
+            # Calculate statistics
+            with torch.no_grad():
+                # Global std across all dimensions
+                global_std = torch.std(features).item()
+                
+                # Batch-wise std (across channels/features for each point)
+                batch_std = torch.std(features, dim=1).mean().item()
+                
+                # Channel-wise std (across batch/points for each channel)
+                channel_std = torch.std(features, dim=0)
+                channel_mean_std = channel_std.mean().item()
+                channel_min_std = channel_std.min().item()
+                channel_max_std = channel_std.max().item()
+                
+                stats = {
+                    "global_std": global_std,
+                    "batch_std": batch_std,
+                    "channel_mean_std": channel_mean_std,
+                    "channel_min_std": channel_min_std,
+                    "channel_max_std": channel_max_std
+                }
+                        
+            # Log to tensorboard/wandb if available
+            if hasattr(self.trainer, 'writer') and self.trainer.writer is not None:
+                import wandb
+                current_iter = self.trainer.comm_info.get("iter", 0) + 1
+                current_epoch = self.trainer.epoch + 1
+                global_step = wandb.run.step
+                
+                # Log metrics
+                for stat_name, stat_value in stats.items():
+                    self.trainer.writer.add_scalar(
+                        f"{self.prefix}/{module_name}/{stat_name}", 
+                        stat_value,
+                        global_step
+                    )
+                
+                # Log per-channel std if requested
+                if self.track_channels:
+                    for i, std_val in enumerate(channel_std):
+                        self.trainer.writer.add_scalar(
+                            f"{self.prefix}/{module_name}/channel_{i}_std", 
+                            std_val.item(),
+                            global_step
+                        )
+        
+        return hook_fn
+    
+    def after_train(self):
+        """Clean up hooks."""
+        for handle in self.hook_handles:
+            handle.remove()
+    
+    def __repr__(self):
+        return (f"{self.__class__.__name__}("
+                f"log_frequency={self.log_frequency}, "
+                f"prefix='{self.prefix}')")
+
+
+@HOOKS.register_module()
+class ParameterCounter(HookBase):
+    """
+    Hook to count and log parameters in each module at the start of training.
+    
+    This hook provides detailed information about model architecture including:
+    - Total parameters and trainable parameters
+    - Parameter count breakdown by module
+    - Memory footprint estimation
+    
+    Args:
+        show_details (bool): Whether to show per-module breakdown (default: True)
+        show_gradients (bool): Whether to show gradient information (default: True)
+        sort_by_params (bool): Whether to sort modules by parameter count (default: True)
+        min_params (int): Minimum parameters to show a module (default: 0)
+    """
+    
+    def __init__(self, show_details=True, show_gradients=True, sort_by_params=True, min_params=0):
+        self.show_details = show_details
+        self.show_gradients = show_gradients
+        self.sort_by_params = sort_by_params
+        self.min_params = min_params
+    
+    def before_train(self):
+        """Count and log parameter information before training starts."""
+        self.trainer.logger.info("=" * 80)
+        self.trainer.logger.info("MODEL PARAMETER ANALYSIS")
+        self.trainer.logger.info("=" * 80)
+        
+        # Get the model (unwrap DDP if present)
+        model = self.trainer.model
+        if hasattr(model, 'module'):
+            model = model.module
+        
+        # Count total parameters
+        total_params = sum(p.numel() for p in model.parameters())
+        trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        non_trainable_params = total_params - trainable_params
+        
+        # Estimate memory footprint (assuming float32)
+        memory_mb = (total_params * 4) / (1024 * 1024)
+        
+        # Log overall statistics
+        self.trainer.logger.info(f"Total Parameters: {total_params:,}")
+        self.trainer.logger.info(f"Trainable Parameters: {trainable_params:,}")
+        self.trainer.logger.info(f"Non-trainable Parameters: {non_trainable_params:,}")
+        self.trainer.logger.info(f"Estimated Memory (params only): {memory_mb:.2f} MB")
+        
+        if self.show_details:
+            self.trainer.logger.info("-" * 80)
+            self.trainer.logger.info("PARAMETER BREAKDOWN BY MODULE")
+            self.trainer.logger.info("-" * 80)
+            
+            module_stats = []
+            
+            # Collect statistics for each named module
+            for name, module in model.named_modules():
+                if name == "":  # Skip root module
+                    continue
+                    
+                # Count parameters in this specific module (not children)
+                module_params = sum(p.numel() for p in module.parameters(recurse=False))
+                module_trainable = sum(p.numel() for p in module.parameters(recurse=False) if p.requires_grad)
+                
+                if module_params >= self.min_params:
+                    module_stats.append({
+                        'name': name,
+                        'type': module.__class__.__name__,
+                        'total_params': module_params,
+                        'trainable_params': module_trainable,
+                        'non_trainable_params': module_params - module_trainable
+                    })
+            
+            # Sort by parameter count if requested
+            if self.sort_by_params:
+                module_stats.sort(key=lambda x: x['total_params'], reverse=True)
+            
+            # Display module breakdown
+            self.trainer.logger.info(f"{'Module Name':<50} {'Type':<20} {'Params':<12} {'Trainable':<12}")
+            self.trainer.logger.info("-" * 94)
+            
+            for stats in module_stats:
+                if stats['total_params'] > 0:
+                    self.trainer.logger.info(
+                        f"{stats['name']:<50} {stats['type']:<20} "
+                        f"{stats['total_params']:<12,} {stats['trainable_params']:<12,}"
+                    )
+            
+            # Show largest modules summary
+            if module_stats:
+                self.trainer.logger.info("-" * 80)
+                self.trainer.logger.info("TOP 10 LARGEST MODULES")
+                self.trainer.logger.info("-" * 80)
+                
+                top_modules = sorted(module_stats, key=lambda x: x['total_params'], reverse=True)[:10]
+                for i, stats in enumerate(top_modules, 1):
+                    if stats['total_params'] > 0:
+                        percent = (stats['total_params'] / total_params) * 100
+                        self.trainer.logger.info(
+                            f"{i:2d}. {stats['name']:<40} {stats['total_params']:>10,} params ({percent:5.1f}%)"
+                        )
+        
+        if self.show_gradients:
+            self.trainer.logger.info("-" * 80)
+            self.trainer.logger.info("GRADIENT INFORMATION")
+            self.trainer.logger.info("-" * 80)
+            
+            grad_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            no_grad_params = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+            
+            if grad_params > 0:
+                self.trainer.logger.info(f"Parameters requiring gradients: {grad_params:,}")
+            if no_grad_params > 0:
+                self.trainer.logger.info(f"Parameters NOT requiring gradients: {no_grad_params:,}")
+                
+                # Show which modules have frozen parameters
+                frozen_modules = []
+                for name, module in model.named_modules():
+                    frozen_in_module = sum(p.numel() for p in module.parameters(recurse=False) if not p.requires_grad)
+                    if frozen_in_module > 0:
+                        frozen_modules.append((name, frozen_in_module))
+                
+                if frozen_modules:
+                    self.trainer.logger.info("Modules with frozen parameters:")
+                    for name, count in frozen_modules:
+                        self.trainer.logger.info(f"  {name}: {count:,} frozen params")
+        
+        self.trainer.logger.info("=" * 80)
+    
+    def __repr__(self):
+        return (f"{self.__class__.__name__}(show_details={self.show_details}, "
+                f"show_gradients={self.show_gradients})")
+
+
+@HOOKS.register_module()
+class FSDPMemoryManager(HookBase):
+    """
+    Hook for managing FSDP memory usage and resharding.
+    
+    This hook monitors FSDP memory usage and performs resharding operations
+    to help with memory management during training.
+    """
+    
+    def __init__(
+        self,
+        reshard_interval=50,
+        log_memory=True,
+        log_frequency=10,
+        auto_reshard=True
+    ):
+        """
+        Args:
+            reshard_interval: Number of steps between automatic resharding operations
+            log_memory: Whether to log memory usage
+            log_frequency: Frequency of memory logging
+            auto_reshard: Whether to perform automatic resharding
+        """
+        self.reshard_interval = reshard_interval
+        self.log_memory = log_memory
+        self.log_frequency = log_frequency
+        self.auto_reshard = auto_reshard
+        self._step_count = 0
+        
+    def before_train(self):
+        """Initialize FSDP memory monitoring."""
+        try:
+            from pointcept.utils.fsdp import is_fsdp
+            self.fsdp_available = True
+            
+            # Check if model uses FSDP
+            model = self.trainer.model
+            if hasattr(model, 'module'):
+                model = model.module
+            self.has_fsdp_model = is_fsdp(model) or (hasattr(model, 'student') and any(is_fsdp(m) for m in model.student.values()))
+            
+            if self.has_fsdp_model:
+                self.trainer.logger.info("FSDP memory manager initialized")
+            else:
+                self.trainer.logger.info("No FSDP models detected, FSDP memory manager disabled")
+                
+        except ImportError:
+            self.fsdp_available = False
+            self.has_fsdp_model = False
+            self.trainer.logger.warning("FSDP not available, memory manager disabled")
+    
+    def after_step(self):
+        """Perform FSDP memory management after each step."""
+        if not self.fsdp_available or not self.has_fsdp_model:
+            return
+            
+        self._step_count += 1
+        
+        # Log memory usage
+        if self.log_memory and self._step_count % self.log_frequency == 0:
+            if torch.cuda.is_available():
+                memory_allocated = torch.cuda.memory_allocated() / 1024**3  # GB
+                memory_reserved = torch.cuda.memory_reserved() / 1024**3   # GB
+                
+                if self.trainer.writer is not None:
+                    self.trainer.writer.add_scalar(
+                        "memory/cuda_allocated_gb", memory_allocated, self._step_count
+                    )
+                    self.trainer.writer.add_scalar(
+                        "memory/cuda_reserved_gb", memory_reserved, self._step_count
+                    )
+        
+        # Automatic resharding
+        if self.auto_reshard and self._step_count % self.reshard_interval == 0:
+            try:
+                from pointcept.utils.fsdp import reshard_fsdp_model
+                
+                model = self.trainer.model
+                if hasattr(model, 'module'):
+                    model = model.module
+                    
+                # Reshard main model
+                if hasattr(model, 'student') and hasattr(model, 'teacher'):
+                    # Handle student-teacher models like Sonata
+                    reshard_fsdp_model(model.student)
+                    reshard_fsdp_model(model.teacher)
+                else:
+                    # Handle single models
+                    reshard_fsdp_model(model)
+                    
+            except Exception as e:
+                self.trainer.logger.warning(f"FSDP resharding failed: {e}")
+    
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}("
+            f"reshard_interval={self.reshard_interval}, "
+            f"log_memory={self.log_memory}, "
+            f"log_frequency={self.log_frequency}, "
+            f"auto_reshard={self.auto_reshard})"
+        )
+
+
+@HOOKS.register_module()
+class FSDPCheckpointHook(HookBase):
+    """
+    Hook for FSDP-aware checkpointing.
+    
+    This hook handles saving and loading checkpoints for FSDP models,
+    ensuring proper state dict handling.
+    """
+    
+    def __init__(self, save_freq=None, save_dir=None):
+        """
+        Args:
+            save_freq: Save frequency in epochs (None to use trainer's frequency)
+            save_dir: Save directory (None to use trainer's save path)
+        """
+        self.save_freq = save_freq
+        self.save_dir = save_dir
+        self.checkpointer = None
+        
+    def before_train(self):
+        """Initialize FSDP checkpointer."""
+        try:
+            from pointcept.utils.fsdp import FSDPCheckpointer, is_fsdp
+            
+            model = self.trainer.model
+            if hasattr(model, 'module'):
+                model = model.module
+                
+            # Check if we have FSDP models
+            has_fsdp = is_fsdp(model) or (hasattr(model, 'student') and any(is_fsdp(m) for m in model.student.values()))
+            
+            if has_fsdp:
+                save_dir = self.save_dir or os.path.join(self.trainer.cfg.save_path, "model")
+                self.checkpointer = FSDPCheckpointer(
+                    model=model,
+                    save_dir=save_dir,
+                    logger=self.trainer.logger
+                )
+                
+                # Add optimizer and scheduler to checkpointer
+                if hasattr(self.trainer, 'optimizer'):
+                    self.checkpointer.add_checkpointable("optimizer", self.trainer.optimizer)
+                if hasattr(self.trainer, 'scheduler'):
+                    self.checkpointer.add_checkpointable("scheduler", self.trainer.scheduler)
+                if hasattr(self.trainer, 'scaler') and self.trainer.scaler is not None:
+                    self.checkpointer.add_checkpointable("scaler", self.trainer.scaler)
+                    
+                self.trainer.logger.info("FSDP checkpointer initialized")
+            else:
+                self.trainer.logger.info("No FSDP models detected, using standard checkpointing")
+                
+        except ImportError:
+            self.trainer.logger.warning("FSDP not available, using standard checkpointing")
+    
+    def after_epoch(self):
+        """Save FSDP checkpoint after epoch if needed."""
+        if self.checkpointer is None:
+            return
+            
+        save_freq = self.save_freq or self.trainer.cfg.get('save_freq', 1)
+        if (self.trainer.epoch + 1) % save_freq == 0:
+            checkpoint_name = f"model_epoch_{self.trainer.epoch + 1}"
+            self.checkpointer.save(
+                checkpoint_name,
+                epoch=self.trainer.epoch,
+                step=self.trainer.iter
+            )
+            
+    def after_train(self):
+        """Save final FSDP checkpoint after training."""
+        if self.checkpointer is not None:
+            self.checkpointer.save(
+                "model_final",
+                epoch=self.trainer.epoch,
+                step=self.trainer.iter
+            )
+    
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}("
+            f"save_freq={self.save_freq}, "
+            f"save_dir={self.save_dir})"
+        )
+
+
+
+@HOOKS.register_module()
+class LayerScaleGammaHistogram(HookBase):
+    """
+    log a wandb histogram-like chart of layerscale gamma parameters in model order
+
+    this collects parameters whose names include 'gamma' (common for layerscale),
+    ordered by module traversal, summarizes each to a scalar (mean), and logs a
+    bar-style histogram where bin order matches model appearance. it registers a
+    forward hook on the model and logs every n training steps.
+    """
+
+    def __init__(self, every_n_steps=100, key="layerscale/gamma_hist"):  # noqa: D401
+        self.every_n_steps = every_n_steps
+        self.key = key
+        self._gamma_params = []
+        self._hook_handle = None
+        self._step_count = 0
+
+    def before_train(self):
+        # unwrap ddp if needed (for param discovery). register hook on unwrapped root
+        model = self.trainer.model
+        if hasattr(model, "module"):
+            model = model.module
+
+        # collect gamma parameters in model traversal order
+        gamma_params = []
+        for module_name, module in model.named_modules():
+            for param_name, param in module.named_parameters(recurse=False):
+                if "gamma" in param_name.lower():
+                    full_name = f"{module_name}.{param_name}" if module_name else param_name
+                    gamma_params.append((full_name, param))
+        self._gamma_params = gamma_params
+
+        if len(self._gamma_params) == 0:
+            self.trainer.logger.warning("no gamma parameters found for LayerScaleGammaHistogram")
+        else:
+            names_preview = [n for n, _ in self._gamma_params[:3]]
+            self.trainer.logger.info(
+                f"found {len(self._gamma_params)} gamma params, first: {names_preview}"
+            )
+
+        # register a forward hook on the root module to trigger every n steps
+        def _forward_hook(module, inputs, output):
+            # only during training steps
+            if not module.training:
+                return
+            self._step_count += 1
+            if self.every_n_steps > 0 and (self._step_count % self.every_n_steps == 0):
+                self._log_histogram()
+
+        # attach to the underlying model (not the DDP wrapper)
+        hook_root = self.trainer.model.module if hasattr(self.trainer.model, "module") else self.trainer.model
+        self._hook_handle = hook_root.register_forward_hook(_forward_hook)
+
+    def _log_histogram(self):
+        if not is_main_process() or len(self._gamma_params) == 0:
+            return
+        try:
+            import wandb
+        except Exception:
+            self.trainer.logger.warning("wandb not available, skip LayerScaleGammaHistogram logging")
+            return
+
+        # summarize each gamma param to a scalar (mean over all elements)
+        values = []
+        for _, p in self._gamma_params:
+            with torch.no_grad():
+                v = p.detach().float()
+                values.append(v.mean().abs().item())
+
+        # create a bar-style chart with ordered bins
+        table_data = [(i, val) for i, val in enumerate(values)]
+        table = wandb.Table(data=table_data, columns=["order", "gamma_mean"])
+        chart = wandb.plot.bar(table, "order", "gamma_mean", title="LayerScale gamma")
+
+        # use writer step if available, else let wandb manage it
+        step = None
+        if getattr(self.trainer, "writer", None) is not None and getattr(self.trainer.writer, "run", None) is not None:
+            try:
+                step = self.trainer.writer.run.step
+            except Exception:
+                step = None
+
+        if step is None:
+            wandb.log({self.key: chart})
+        else:
+            wandb.log({self.key: chart}, step=step)
+
+    def after_train(self):
+        if self._hook_handle is not None:
+            self._hook_handle.remove()
+            self._hook_handle = None

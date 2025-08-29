@@ -327,9 +327,7 @@ class Sonata(PointModel):
         index1 = torch.arange(
             index2.shape[0], device=index2.device, dtype=torch.long
         ).unsqueeze(-1)
-        index = torch.cat([index1, index2], dim=-1)[
-            distance.squeeze(-1) < self.match_max_r
-        ]
+        index = torch.cat([index1, index2], dim=-1)[distance.squeeze(-1) < self.match_max_r]
         return index
 
     @torch.no_grad()
@@ -528,5 +526,8 @@ class Sonata(PointModel):
 
         if get_world_size() > 1:
             for loss in result_dict.values():
-                dist.all_reduce(loss, op=dist.ReduceOp.AVG)
+                loss = loss.clone()
+                dist.nn.all_reduce(loss, op=dist.ReduceOp.SUM)
+                loss.div_(get_world_size())
+                # dist.all_reduce(loss, op=dist.ReduceOp.AVG)
         return result_dict

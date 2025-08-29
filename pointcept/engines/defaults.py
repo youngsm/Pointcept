@@ -13,23 +13,29 @@ import argparse
 import multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
-
 import pointcept.utils.comm as comm
 from pointcept.utils.env import get_random_seed, set_seed
 from pointcept.utils.config import Config, DictAction
 
 
-def create_ddp_model(model, *, fp16_compression=False, **kwargs):
+def create_ddp_model(model, *, fp16_compression=False, use_fsdp=False, fsdp_config=None, modules_to_wrap=None, **kwargs):
     """
-    Create a DistributedDataParallel model if there are >1 processes.
+    Create a DistributedDataParallel or FSDP model if there are >1 processes.
     Args:
         model: a torch.nn.Module
         fp16_compression: add fp16 compression hooks to the ddp object.
             See more at https://pytorch.org/docs/stable/ddp_comm_hooks.html#torch.distributed.algorithms.ddp_comm_hooks.default_hooks.fp16_compress_hook
+        use_fsdp: whether to use FSDP instead of DDP
+        fsdp_config: FSDP configuration object
+        modules_to_wrap: set of module types to wrap for FSDP
         kwargs: other arguments of :module:`torch.nn.parallel.DistributedDataParallel`.
     """
     if comm.get_world_size() == 1:
         return model
+    
+    if use_fsdp:
+        return create_fsdp_model(model, fsdp_config=fsdp_config, modules_to_wrap=modules_to_wrap)
+    
     # kwargs['find_unused_parameters'] = True
     if "device_ids" not in kwargs:
         kwargs["device_ids"] = [comm.get_local_rank()]
@@ -41,6 +47,32 @@ def create_ddp_model(model, *, fp16_compression=False, **kwargs):
 
         ddp.register_comm_hook(state=None, hook=comm_hooks.fp16_compress_hook)
     return ddp
+
+
+def create_fsdp_model(model, *, fsdp_config=None, modules_to_wrap=None):
+    """
+    Create a FullyShardedDataParallel model.
+    Args:
+        model: a torch.nn.Module
+        fsdp_config: FSDP configuration object
+        modules_to_wrap: set of module types to wrap for FSDP
+    """
+    from pointcept.utils.fsdp import get_fsdp_wrapper
+    
+    if fsdp_config is None:
+        # Default FSDP config if none provided
+        from types import SimpleNamespace
+        fsdp_config = SimpleNamespace(
+            sharding_strategy="FULL_SHARD",
+            mixed_precision=SimpleNamespace(
+                param_dtype="fp16",
+                reduce_dtype="fp16", 
+                buffer_dtype="fp32"
+            )
+        )
+    
+    fsdp_wrapper = get_fsdp_wrapper(fsdp_config, modules_to_wrap)
+    return fsdp_wrapper(model)
 
 
 def worker_init_fn(worker_id, num_workers, rank, seed):
@@ -120,9 +152,18 @@ def default_config_parser(file_path, options):
     if cfg.seed is None:
         cfg.seed = get_random_seed()
 
-    cfg.data.train.loop = cfg.epoch // cfg.eval_epoch
+    # keep original train loop length when resuming with non-multiple epochs
+    # this preserves len(train_loader) so scheduler.total_steps stays the same
+    # and all schedulers remain at their final values during resume-extensions.
+    if (not cfg.resume) or (cfg.epoch % cfg.eval_epoch == 0):
+        cfg.data.train.loop = cfg.epoch // cfg.eval_epoch
 
-    os.makedirs(os.path.join(cfg.save_path, "model"), exist_ok=True)
+    model_path = os.path.join(cfg.save_path, "model")
+    try:
+        os.makedirs(model_path, exist_ok=True)
+    except FileExistsError:
+        pass
+
     if not cfg.resume:
         cfg.dump(os.path.join(cfg.save_path, "config.py"))
     return cfg
@@ -144,9 +185,12 @@ def default_setup(cfg):
         cfg.batch_size_test // world_size if cfg.batch_size_test is not None else 1
     )
     # update data loop
-    assert cfg.epoch % cfg.eval_epoch == 0
+    # allow non-multiple epochs when resuming to extend training beyond the
+    # original evaluation horizon without changing scheduler total steps.
+    if not cfg.resume:
+        assert cfg.epoch % cfg.eval_epoch == 0
     # settle random seed
     rank = comm.get_rank()
     seed = None if cfg.seed is None else cfg.seed + rank * cfg.num_worker_per_gpu
-    set_seed(seed)
+    set_seed(seed, deterministic=cfg.deterministic)
     return cfg

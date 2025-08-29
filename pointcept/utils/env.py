@@ -23,9 +23,10 @@ def get_random_seed():
     return seed
 
 
-def set_seed(seed=None):
+def set_seed(seed=None, deterministic=False):
     if seed is None:
         seed = get_random_seed()
+
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -33,4 +34,9 @@ def set_seed(seed=None):
     torch.cuda.manual_seed_all(seed)
     cudnn.benchmark = False
     cudnn.deterministic = True
+    if deterministic:
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.use_deterministic_algorithms(True)
     os.environ["PYTHONHASHSEED"] = str(seed)

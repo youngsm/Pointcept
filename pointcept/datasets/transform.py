@@ -5,6 +5,8 @@ Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com)
 Please cite our work if the code is helpful to you.
 """
 
+from __future__ import annotations
+
 import random
 import numbers
 import scipy
@@ -17,6 +19,12 @@ import copy
 from collections.abc import Sequence, Mapping
 
 from pointcept.utils.registry import Registry
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Optional, Tuple
+# from cnms import cnms
+# from pytorch3d import _C
+# from pytorch3d.ops import ball_query, knn_points
 
 TRANSFORMS = Registry("transforms")
 
@@ -157,7 +165,7 @@ class NormalizeCoord(object):
             else:
                 centroid = np.array(self.center)
                 data_dict["coord"] -= centroid
-            
+
             if self.scale is None:
                 m = np.max(np.sqrt(np.sum(data_dict["coord"] ** 2, axis=1)))
                 data_dict["coord"] = data_dict["coord"] / m
@@ -165,11 +173,16 @@ class NormalizeCoord(object):
                 data_dict["coord"] = data_dict["coord"] / self.scale
         return data_dict
 
+
 @TRANSFORMS.register_module()
 class LogTransform(object):
-    def __init__(self, min_val=1.0e-2, max_val=20.0):
+    def __init__(self, min_val=1.0e-2, max_val=20.0, log=True, keys=("energy",)):
         self.min_val = min_val
         self.max_val = max_val
+        self.log = log
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        self.keys = keys
 
     def log_transform(self, x):
         """Transform energy to logarithmic scale on [-1,1]"""
@@ -178,10 +191,22 @@ class LogTransform(object):
         y1 = np.log10(self.max_val + self.min_val)
         return 2 * (np.log10(x + self.min_val) - y0) / (y1 - y0) - 1
 
+    def linear_transform(self, x):
+        """Transform energy to linear scale on [-1,1]"""
+        return 2 * (x - self.min_val) / (self.max_val - self.min_val) - 1
+
     def __call__(self, data_dict):
-        if "energy" in data_dict.keys():
-            data_dict["energy"] = self.log_transform(data_dict["energy"])
+        for k in self.keys:
+            if k in data_dict.keys():
+                data_dict[k] = (
+                    self.log_transform(data_dict[k])
+                    if self.log
+                    else self.linear_transform(data_dict[k])
+                )
+            else:
+                raise ValueError(f"Key {k} not found in data_dict")
         return data_dict
+
 
 @TRANSFORMS.register_module()
 class PositiveShift(object):
@@ -200,11 +225,11 @@ class CenterShift(object):
     def __call__(self, data_dict):
         if "coord" in data_dict.keys():
             x_min, y_min, z_min = data_dict["coord"].min(axis=0)
-            x_max, y_max, _ = data_dict["coord"].max(axis=0)
+            x_max, y_max, z_max = data_dict["coord"].max(axis=0)
             if self.apply_z:
                 shift = [(x_min + x_max) / 2, (y_min + y_max) / 2, z_min]
             else:
-                shift = [(x_min + x_max) / 2, (y_min + y_max) / 2, 0]
+                shift = [(x_min + x_max) / 2, (y_min + y_max) / 2, (z_min + z_max) / 2]
             data_dict["coord"] -= shift
         return data_dict
 
@@ -373,19 +398,73 @@ class RandomFlip(object):
 
 @TRANSFORMS.register_module()
 class RandomJitter(object):
-    def __init__(self, sigma=0.01, clip=0.05):
+    def __init__(self, sigma=0.01, clip=0.05, keys=("coord",)):
         assert clip > 0
         self.sigma = sigma
         self.clip = clip
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        self.keys = keys
 
     def __call__(self, data_dict):
-        if "coord" in data_dict.keys():
-            jitter = np.clip(
-                self.sigma * np.random.randn(data_dict["coord"].shape[0], 3),
-                -self.clip,
-                self.clip,
-            )
-            data_dict["coord"] += jitter
+        for k in self.keys:
+            if k in data_dict.keys():
+                jitter = np.clip(
+                    self.sigma
+                    * np.random.randn(data_dict[k].shape[0], data_dict[k].shape[1]),
+                    -self.clip,
+                    self.clip,
+                )
+                data_dict[k] += jitter
+            else:
+                raise ValueError(f"Key {k} not found in data_dict")
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class MultiplicativeRandomJitter(object):
+    def __init__(self, sigma=0.05, clip=0.05, keys=("energy",), p=0.5):
+        assert clip > 0
+        self.sigma = sigma
+        self.clip = clip
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        self.keys = keys
+        self.p = p
+
+    def __call__(self, data_dict):
+        if random.random() > self.p:
+            return data_dict
+        for k in self.keys:
+            if k in data_dict.keys():
+                noise = np.clip(
+                    np.random.randn(*data_dict[k].shape) * self.sigma,
+                    -self.clip,
+                    self.clip,
+                )
+                data_dict[k] *= 1.0 + noise
+            else:
+                raise ValueError(f"Key {k} not found in data_dict")
+        return data_dict
+
+@TRANSFORMS.register_module()
+class SetRandomValue(object):
+    def __init__(self, sigma=0.05, clip=0.05, keys=("energy",)):
+        assert clip > 0
+        self.sigma = sigma
+        self.clip = clip
+        self.keys = keys if isinstance(keys, tuple) else (keys,)
+
+    def __call__(self, data_dict):
+        for k in self.keys:
+            if k in data_dict.keys():
+                data_dict[k] = np.clip(
+                    np.random.randn(*data_dict[k].shape) * self.sigma,
+                    -self.clip,
+                    self.clip,
+                )
+            else:
+                raise ValueError(f"Key {k} not found in data_dict")
         return data_dict
 
 
@@ -456,6 +535,25 @@ class ChromaticJitter(object):
             noise *= self.std * 255
             data_dict["color"][:, :3] = np.clip(
                 noise + data_dict["color"][:, :3], 0, 255
+            )
+        return data_dict
+
+
+@TRANSFORMS.register_module()
+class EnergyJitter(object):
+    def __init__(self, p=0.5, jitter_ratio=0.005, min_val=0.0):
+        self.p = p
+        self.jitter_ratio = jitter_ratio
+        self.min_val = min_val
+
+    def __call__(self, data_dict):
+        if "energy" in data_dict.keys() and np.random.rand() < self.p:
+            # jitter by +/- 0.5%
+            jitter = (
+                np.random.rand(*data_dict["energy"].shape) * 2 - 1
+            ) * self.jitter_ratio
+            data_dict["energy"] = np.clip(
+                data_dict["energy"] * (1 + jitter), self.min_val, None
             )
         return data_dict
 
@@ -1050,6 +1148,8 @@ class MultiViewGenerator(object):
         max_size=65536,
         center_height_scale=(0, 1),
         shared_global_view=False,
+        center_sampling="random",  # or cnms
+        center_sampling_kwargs=None,
         view_keys=("coord", "origin_coord", "color", "normal"),
     ):
         self.global_view_num = global_view_num
@@ -1064,6 +1164,8 @@ class MultiViewGenerator(object):
         self.shared_global_view = shared_global_view
         self.view_keys = view_keys
         assert "coord" in view_keys
+        self.center_sampling = center_sampling
+        self.center_sampling_kwargs = center_sampling_kwargs
 
     def get_view(self, point, center, scale):
         coord = point["coord"]
@@ -1079,6 +1181,16 @@ class MultiViewGenerator(object):
             # inherit index_valid_keys from point
             view["index_valid_keys"] = point["index_valid_keys"]
         return view
+
+    def get_center(self, coord, mask=None):
+        if mask is None:
+            possible_centers = coord
+        else:
+            possible_centers = coord[np.where(mask)[0]]
+        if self.center_sampling == "cnms":
+            from cnms import cnms
+            possible_centers, _, _ = cnms(possible_centers, **self.center_sampling_kwargs)
+        return possible_centers[np.random.choice(possible_centers.shape[0])]
 
     def __call__(self, data_dict):
         coord = data_dict["coord"]

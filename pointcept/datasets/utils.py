@@ -12,7 +12,7 @@ import torch
 from torch.utils.data.dataloader import default_collate
 
 
-def collate_fn(batch):
+def collate_fn(batch, mix_prob=0):
     """
     collate function for point cloud which support dict and list,
     'coord' is necessary to determine 'offset'

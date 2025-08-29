@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.utils.data
 from packaging import version
 from functools import partial
+import contextlib
 
 if sys.version_info >= (3, 10):
     from collections.abc import Iterator
@@ -33,7 +34,6 @@ from pointcept.utils.registry import Registry
 
 TRAINERS = Registry("trainers")
 AMP_DTYPE = dict(
-    float16=torch.float16,
     bfloat16=torch.bfloat16,
 )
 
@@ -86,6 +86,8 @@ class TrainerBase:
             self.after_train()
 
     def before_train(self):
+        if self.cfg.matmul_precision is not None:
+            torch.set_float32_matmul_precision(self.cfg.matmul_precision)
         for h in self.hooks:
             h.before_train()
 
@@ -124,7 +126,10 @@ class Trainer(TrainerBase):
         super(Trainer, self).__init__()
         self.epoch = 0
         self.start_epoch = 0
-        self.max_epoch = cfg.eval_epoch
+        # When resuming, use cfg.epoch as the absolute horizon so we can
+        # extend training beyond the previous end without changing schedules.
+        # Otherwise, for fresh runs, keep original behavior (eval_epoch).
+        self.max_epoch = cfg.epoch if cfg.resume else cfg.eval_epoch
         self.best_metric_value = -torch.inf
         self.logger = get_root_logger(
             log_file=os.path.join(cfg.save_path, "train.log"),
@@ -148,9 +153,11 @@ class Trainer(TrainerBase):
         self.scaler = self.build_scaler()
         self.logger.info("=> Building hooks ...")
         self.register_hooks(self.cfg.hooks)
+        
 
     def train(self):
-        with EventStorage() as self.storage, ExceptionWriter():
+        anomaly_context = torch.autograd.detect_anomaly(enabled=self.cfg.detect_anomaly) if self.cfg.detect_anomaly else contextlib.nullcontext()
+        with EventStorage() as self.storage, ExceptionWriter(), anomaly_context:
             # => before train
             self.before_train()
             self.logger.info(">>>>>>>>>>>>>>>> Start Training >>>>>>>>>>>>>>>>")
@@ -158,6 +165,8 @@ class Trainer(TrainerBase):
                 # => before epoch
                 if comm.get_world_size() > 1:
                     self.train_loader.sampler.set_epoch(self.epoch)
+                self.comm_info["epoch"] = self.epoch
+                self.comm_info["iter_per_epoch"] = len(self.train_loader)
                 self.model.train()
                 self.data_iterator = enumerate(self.train_loader)
                 self.before_epoch()
@@ -232,15 +241,41 @@ class Trainer(TrainerBase):
     def build_model(self):
         model = build_model(self.cfg.model)
         if self.cfg.sync_bn:
+            assert not self.cfg.get('use_fsdp', False), "SyncBN is not supported with FSDP"
             model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
         n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
         # logger.info(f"Model: \n{self.model}")
-        self.logger.info(f"Num params: {n_parameters}")
-        model = create_ddp_model(
-            model.cuda(),
-            broadcast_buffers=False,
-            find_unused_parameters=self.cfg.find_unused_parameters,
-        )
+        self.logger.info(f"Num params: {n_parameters:,}")
+        
+        # Move model to GPU before wrapping
+        model = model.cuda()
+        
+        # Check if FSDP is enabled
+        use_fsdp = self.cfg.get('use_fsdp', False)
+        if use_fsdp:
+            self.logger.info("Using FSDP for distributed training")
+            
+            # Prepare model for FSDP if it has the method
+            if hasattr(model, 'prepare_for_distributed_training'):
+                fsdp_config = self.cfg.get('fsdp_config', None)
+                modules_to_wrap = self.cfg.get('fsdp_modules_to_wrap', None)
+                model.prepare_for_distributed_training(fsdp_config, modules_to_wrap)
+                return model
+            
+            # Fallback: Wrap with FSDP using create_ddp_model for models without prepare_for_distributed_training
+            model = create_ddp_model(
+                model,
+                use_fsdp=True,
+                fsdp_config=self.cfg.get('fsdp_config', None),
+                modules_to_wrap=self.cfg.get('fsdp_modules_to_wrap', None),
+            )
+        else:
+            # Use standard DDP
+            model = create_ddp_model(
+                model,
+                broadcast_buffers=False,
+                find_unused_parameters=self.cfg.find_unused_parameters,
+            )
         return model
 
     def build_writer(self):
@@ -286,6 +321,7 @@ class Trainer(TrainerBase):
             worker_init_fn=init_fn,
             drop_last=len(train_data) > self.cfg.batch_size,
             persistent_workers=True,
+            # in_order=self.cfg.deterministic,
         )
         return train_loader
 
@@ -301,10 +337,11 @@ class Trainer(TrainerBase):
                 val_data,
                 batch_size=self.cfg.batch_size_val_per_gpu,
                 shuffle=False,
-                num_workers=self.cfg.num_worker_per_gpu,
+                num_workers=0,
                 pin_memory=True,
                 sampler=val_sampler,
                 collate_fn=collate_fn,
+                # in_order=self.cfg.deterministic,
             )
         return val_loader
 
@@ -318,12 +355,21 @@ class Trainer(TrainerBase):
         return build_scheduler(self.cfg.scheduler, self.optimizer)
 
     def build_scaler(self):
-        if version.parse(torch.__version__) >= version.parse("2.4"):
-            grad_scaler = partial(torch.amp.GradScaler, device="cuda")
+        if not self.cfg.enable_amp:
+            return None
+            
+        # Use FSDP-specific scaler if FSDP is enabled
+        if self.cfg.get('use_fsdp', False):
+            from pointcept.utils.fsdp import ShardedGradScaler
+            scaler = ShardedGradScaler()
         else:
-            # deprecated warning
-            grad_scaler = torch.cuda.amp.GradScaler
-        scaler = grad_scaler() if self.cfg.enable_amp else None
+            # Use standard grad scaler for DDP
+            if version.parse(torch.__version__) >= version.parse("2.4"):
+                grad_scaler = partial(torch.amp.GradScaler, device="cuda")
+            else:
+                # deprecated warning
+                grad_scaler = torch.cuda.amp.GradScaler
+            scaler = grad_scaler()
         return scaler
 
 
@@ -379,6 +425,7 @@ class InsegTrainer(Trainer):
             worker_init_fn=init_fn,
             drop_last=len(train_data) > self.cfg.batch_size,
             persistent_workers=True,
+            in_order=self.cfg.deterministic,
         )
         return train_loader
     
@@ -399,5 +446,6 @@ class InsegTrainer(Trainer):
                 sampler=val_sampler,
                 # Use inseg_collate_fn for validation as well
                 collate_fn=partial(inseg_collate_fn, mix_prob=0),
+                # in_order=self.cfg.deterministic,
             )
         return val_loader

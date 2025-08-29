@@ -5,6 +5,10 @@ Author: Xiaoyang Wu (xiaoyang.wu.cs@gmail.com)
 Please cite our work if the code is helpful to you.
 """
 
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from pointcept.engines.defaults import (
     default_argument_parser,
     default_config_parser,
@@ -12,7 +16,11 @@ from pointcept.engines.defaults import (
 )
 from pointcept.engines.train import TRAINERS
 from pointcept.engines.launch import launch
+import pointcept
 
+print("="*100)
+print(pointcept.__file__)
+print("="*100)
 
 def main_worker(cfg):
     cfg = default_setup(cfg)

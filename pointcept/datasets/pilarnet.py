@@ -227,6 +227,7 @@ class PILArNetH5Dataset(Dataset):
         # Compute semantic ids for each point
         data_semantic_id = np.repeat(semantic_id, cluster_size)
         data_group_id = np.repeat(group_id, cluster_size)
+        data_cluster_id = np.repeat(np.arange(len(cluster_size)), cluster_size)
 
         # Apply energy threshold if needed
         if self.energy_threshold > 0:
@@ -234,10 +235,10 @@ class PILArNetH5Dataset(Dataset):
             data = data[threshold_mask]
             data_semantic_id = data_semantic_id[threshold_mask]
             data_group_id = data_group_id[threshold_mask]
-            
-            if data.shape[0] < self.min_points:
-                # Try another data point if this one is too small after filtering
-                return self.get_data((idx + 1) % len(self))
+            data_cluster_id = data_cluster_id[threshold_mask]
+            # if data.shape[0] < self.min_points:
+            #     # Try another data point if this one is too small after filtering
+            #     return self.get_data((idx + 1) % len(self))
         
         # Prepare return dictionary
         data_dict = {}
@@ -254,6 +255,7 @@ class PILArNetH5Dataset(Dataset):
         
         # Dummy instance for compatibility
         data_dict["instance"] = data_group_id.astype(np.int32)[:, None]
+        data_dict["cluster"] = data_cluster_id.astype(np.int32)[:, None]
         
         # Add metadata
         h5_name = os.path.basename(self.h5_files[h5_idx])
@@ -356,7 +358,7 @@ class PILArNetH5Dataset(Dataset):
             if isinstance(dataset, PILArNetH5Dataset):
                 dataset.h5py_worker_init()
             else:
-                # Handle case where the dataset is wrapped in a ConcatDataset
+                # case where the dataset is wrapped in a ConcatDataset
                 for d in getattr(dataset, 'datasets', []):
                     if isinstance(d, PILArNetH5Dataset):
                         d.h5py_worker_init() 

@@ -39,7 +39,7 @@ class HookBase:
 @HOOKS.register_module()
 class ModelHook(HookBase):
     def before_train(self):
-        if comm.get_world_size() > 1 and isinstance(
+        if comm.get_world_size() > 1 and hasattr(self.trainer.model, 'module') and isinstance(
             self.trainer.model.module, HookBase
         ):
             self.model = weakref.proxy(self.trainer.model.module)

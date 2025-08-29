@@ -87,7 +87,14 @@ def _flatten_binary_scores(scores, labels, ignore=None):
 
 
 def _lovasz_softmax(
-    probas, labels, classes="present", class_seen=None, class_weights=None, per_image=False, ignore=None
+    probas,
+    labels,
+    classes="present",
+    class_seen=None,
+    class_weights=None,
+    per_image=False,
+    ignore=None,
+    penalize_pred: bool = False,
 ):
     """Multi-class Lovasz-Softmax loss
     Args:
@@ -104,7 +111,8 @@ def _lovasz_softmax(
             _lovasz_softmax_flat(
                 *_flatten_probas(prob.unsqueeze(0), lab.unsqueeze(0), ignore),
                 classes=classes,
-                class_weights=class_weights
+                class_weights=class_weights,
+                penalize_pred=penalize_pred,
             )
             for prob, lab in zip(probas, labels)
         )
@@ -113,12 +121,20 @@ def _lovasz_softmax(
             *_flatten_probas(probas, labels, ignore),
             classes=classes,
             class_seen=class_seen,
-            class_weights=class_weights
+            class_weights=class_weights,
+            penalize_pred=penalize_pred,
         )
     return loss
 
 
-def _lovasz_softmax_flat(probas, labels, classes="present", class_seen=None, class_weights=None):
+def _lovasz_softmax_flat(
+    probas,
+    labels,
+    classes="present",
+    class_seen=None,
+    class_weights=None,
+    penalize_pred: bool = False,
+):
     """Multi-class Lovasz-Softmax loss
     Args:
         @param probas: [P, C] Class probabilities at each prediction (between 0 and 1)
@@ -132,7 +148,22 @@ def _lovasz_softmax_flat(probas, labels, classes="present", class_seen=None, cla
     C = probas.size(1)
     losses = []
     class_indices = []
-    class_to_sum = list(range(C)) if classes in ["all", "present"] else classes
+    # precompute per-pixel predicted-class weights when penalizing predictions
+    pixel_pred_weights = None
+    if class_weights is not None and penalize_pred:
+        with torch.no_grad():
+            pred_idx = probas.argmax(dim=1)
+        if isinstance(class_weights, dict):
+            C = probas.size(1)
+            cw_vec = torch.ones(C, dtype=probas.dtype, device=probas.device)
+            for k, v in class_weights.items():
+                # tolerate keys out of range silently
+                if 0 <= int(k) < C:
+                    cw_vec[int(k)] = torch.as_tensor(v, dtype=probas.dtype, device=probas.device)
+            pixel_pred_weights = cw_vec[pred_idx]
+        elif isinstance(class_weights, (torch.Tensor, list)):
+            cw_vec = torch.as_tensor(class_weights, dtype=probas.dtype, device=probas.device)
+            pixel_pred_weights = cw_vec[pred_idx]
     # for c in class_to_sum:
     for c in labels.unique():
         if class_seen is None:
@@ -149,7 +180,11 @@ def _lovasz_softmax_flat(probas, labels, classes="present", class_seen=None, cla
             errors_sorted, perm = torch.sort(errors, 0, descending=True)
             perm = perm.data
             fg_sorted = fg[perm]
-            losses.append(torch.dot(errors_sorted, _lovasz_grad(fg_sorted)))
+            if pixel_pred_weights is not None:
+                weights_sorted = pixel_pred_weights[perm]
+                losses.append(torch.dot(errors_sorted * weights_sorted, _lovasz_grad(fg_sorted)))
+            else:
+                losses.append(torch.dot(errors_sorted, _lovasz_grad(fg_sorted)))
             class_indices.append(c)
         else:
             if c in class_seen:
@@ -166,11 +201,16 @@ def _lovasz_softmax_flat(probas, labels, classes="present", class_seen=None, cla
                 errors_sorted, perm = torch.sort(errors, 0, descending=True)
                 perm = perm.data
                 fg_sorted = fg[perm]
-                losses.append(torch.dot(errors_sorted, _lovasz_grad(fg_sorted)))
+                if pixel_pred_weights is not None:
+                    weights_sorted = pixel_pred_weights[perm]
+                    losses.append(torch.dot(errors_sorted * weights_sorted, _lovasz_grad(fg_sorted)))
+                else:
+                    losses.append(torch.dot(errors_sorted, _lovasz_grad(fg_sorted)))
                 class_indices.append(c)
     
-    # Apply class weights if provided
-    if class_weights is not None:
+    # Apply class weights if provided.
+    # When penalize_pred=True, per-pixel weights were already applied above.
+    if class_weights is not None and not penalize_pred:
         if isinstance(class_weights, dict):
             weighted_losses = []
             for loss, idx in zip(losses, class_indices):
@@ -240,6 +280,7 @@ class LovaszLoss(_Loss):
         per_image: bool = False,
         ignore_index: Optional[int] = None,
         loss_weight: float = 1.0,
+        penalize_pred: bool = False,
     ):
         """Lovasz loss for segmentation task.
         It supports binary, multiclass and multilabel cases
@@ -265,6 +306,7 @@ class LovaszLoss(_Loss):
         self.class_seen = class_seen
         self.class_weights = class_weights
         self.loss_weight = loss_weight
+        self.penalize_pred = penalize_pred
 
     def forward(self, y_pred, y_true):
         if self.mode in {BINARY_MODE, MULTILABEL_MODE}:
@@ -280,6 +322,7 @@ class LovaszLoss(_Loss):
                 class_weights=self.class_weights,
                 per_image=self.per_image,
                 ignore=self.ignore_index,
+                penalize_pred=self.penalize_pred,
             )
         else:
             raise ValueError("Wrong mode {}.".format(self.mode))

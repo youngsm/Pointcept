@@ -25,6 +25,7 @@ from pointcept.utils import comm
 __all__ = ["DEFAULT_TIMEOUT", "launch"]
 
 DEFAULT_TIMEOUT = timedelta(minutes=60)
+logging.basicConfig(level=logging.INFO)
 
 
 def _is_port_available(port, addr="127.0.0.1"):
@@ -217,26 +218,13 @@ def setup_nccl_env_vars():
     if "NCCL_SOCKET_IFNAME" not in os.environ:
         os.environ["NCCL_SOCKET_IFNAME"] = "^lo"  # Exclude loopback
     
-    # Increase timeouts for large clusters
-    if "NCCL_ASYNC_ERROR_HANDLING" not in os.environ:
-        os.environ["NCCL_ASYNC_ERROR_HANDLING"] = "1"
-    
-    if "NCCL_DEBUG" not in os.environ:
-        os.environ["NCCL_DEBUG"] = "INFO"
-    
     if "NCCL_IB_TIMEOUT" not in os.environ:
         os.environ["NCCL_IB_TIMEOUT"] = "30"
     
     if "NCCL_SOCKET_NTHREADS" not in os.environ:
         os.environ["NCCL_SOCKET_NTHREADS"] = "8"
     
-    # Pytorch specific environment variables
-    if "TORCH_DISTRIBUTED_DEBUG" not in os.environ:
-        os.environ["TORCH_DISTRIBUTED_DEBUG"] = "DETAIL"
-    
-    if "TORCH_NCCL_ASYNC_ERROR_HANDLING" not in os.environ:
-        os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
-    
+    # Pytorch specific environment variables        
     if "TORCH_DISTRIBUTED_TIMEOUT" not in os.environ:
         os.environ["TORCH_DISTRIBUTED_TIMEOUT"] = "1200"  # 20 minutes timeout
 
@@ -305,6 +293,7 @@ def launch(
                 "file:// is not a reliable init_method in multi-machine jobs. Prefer tcp://"
             )
 
+        logger.info(f"Launching {num_gpus_per_machine} processes on machine {machine_rank}")
         mp.spawn(
             _distributed_worker,
             nprocs=num_gpus_per_machine,
@@ -357,7 +346,7 @@ def initialize_process_group_with_retry(backend, init_method, world_size, rank, 
                 if "NCCL_DEBUG" not in os.environ or os.environ["NCCL_DEBUG"] != "INFO":
                     logger.error("Consider setting NCCL_DEBUG=INFO for more detailed error messages")
                 raise e
-                
+            logger.info(f"Sleeping for {retry_interval} seconds")
             time.sleep(retry_interval)
     
     return False
@@ -454,7 +443,7 @@ def _distributed_worker(
         if i == machine_rank:
             comm._LOCAL_PROCESS_GROUP = pg
 
-    assert num_gpus_per_machine <= torch.cuda.device_count()
+    assert num_gpus_per_machine <= torch.cuda.device_count(), f"num_gpus_per_machine {num_gpus_per_machine} is greater than the number of GPUs on this machine {torch.cuda.device_count()}"
     torch.cuda.set_device(local_rank)
 
     # synchronize is needed here to prevent a possible timeout after calling init_process_group

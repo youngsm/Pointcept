@@ -16,6 +16,7 @@ from .oacnns import *
 
 # Semantic Segmentation
 from .context_aware_classifier import *
+from .mask3former import *
 
 # Instance Segmentation
 from .point_group import *
@@ -24,3 +25,4 @@ from .point_group import *
 from .masked_scene_contrast import *
 from .point_prompt_training import *
 from .sonata import *
+from .oneformer import *
